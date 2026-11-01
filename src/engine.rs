@@ -79,7 +79,6 @@ pub enum Event {
         opener: u64,
         id: u64,
         url: String,
-        popup: bool,
         background: bool,
     },
     /// The user clicked a site's notification (its Notification Center ID).
@@ -541,7 +540,6 @@ impl Host {
             opener,
             id,
             url: opening.url,
-            popup: opening.popup,
             background: opening.background,
         };
         if self.events.try_send(event).is_err() {

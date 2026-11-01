@@ -24,8 +24,6 @@ pub const MIDDLE_BUTTON: NSInteger = 1 << 2;
 /// A page WebKit wants opened from this one.
 pub struct Opening {
     pub url: String,
-    /// A script's `window.open`, rather than a `target=_blank` link or form.
-    pub popup: bool,
     /// ⌘-click or middle-click without ⇧: open behind the current tab.
     pub background: bool,
 }
@@ -107,9 +105,8 @@ define_class!(
             let background = link
                 && (modifiers.contains(objc2_app_kit::NSEventModifierFlags::Command) || unsafe { action.buttonNumber() } == MIDDLE_BUTTON)
                 && !modifiers.contains(objc2_app_kit::NSEventModifierFlags::Shift);
-            let popup = kind == WKNavigationType::Other;
             if crate::model::allowed_navigation(&url) {
-                (self.ivars().policy.open)(configuration, Opening { url, popup, background })
+                (self.ivars().policy.open)(configuration, Opening { url, background })
             } else {
                 None
             }

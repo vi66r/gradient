@@ -106,8 +106,9 @@ struct Tab {
     tint_epoch: u64,
     /// The page's zoom level, 1.0 at actual size; see `zoom::Zooms`.
     zoom: f64,
-    /// The tab whose page opened this one with `window.open`; it comes back
-    /// to the front when this page closes itself.
+    /// The tab (or app window) whose page opened this one, by a link or
+    /// `window.open`. Its next tabs go below this one, and it comes back to
+    /// the front when this one closes.
     opener: Option<u64>,
     /// Devices the user declined for the current document. Its later
     /// requests are denied quietly; the next document may ask again.
@@ -152,6 +153,22 @@ impl Tab {
             pending_tint: None,
         }
     }
+}
+
+/// Where a tab `opener` opens goes: right below it, after the tabs it opened
+/// before (and theirs), so links opened in a row keep their order. None when
+/// the opener isn't in this list (an app window).
+fn child_position(tabs: &[Tab], opener: u64) -> Option<usize> {
+    let index = tabs.iter().position(|tab| tab.id == opener)?;
+    let mut family = vec![opener];
+    let mut position = index + 1;
+    while let Some(tab) = tabs.get(position)
+        && tab.opener.is_some_and(|parent| family.contains(&parent))
+    {
+        family.push(tab.id);
+        position += 1;
+    }
+    Some(position)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -753,12 +770,13 @@ impl Browser {
     }
 
     fn new_tab(&mut self, url: String, private: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.new_tab_at(0, url, private, window, cx);
+        self.new_tab_at(0, None, url, private, window, cx);
     }
 
     fn new_tab_at(
         &mut self,
         position: usize,
+        opener: Option<u64>,
         url: String,
         private: bool,
         window: &mut Window,
@@ -785,7 +803,9 @@ impl Browser {
         let id = engine::next_id(&self.ids);
         // Newest first: the sidebar reads top-down from what you just opened.
         let position = position.min(self.tabs.len());
-        self.tabs.insert(position, Tab::new(id, url, private));
+        let mut tab = Tab::new(id, url, private);
+        tab.opener = opener;
+        self.tabs.insert(position, tab);
         if let Some(blank) = placeholder
             && blank != id
             && let Some(index) = self.tabs.iter().position(|tab| tab.id == blank)
@@ -801,10 +821,11 @@ impl Browser {
     }
 
     /// A tab opened behind the current one (a ⌘- or middle-clicked link, a
-    /// middle-clicked History row). It loads right away, in the current Space,
-    /// which already holds `private`.
+    /// middle-clicked History row): below its opener, or on top. It loads
+    /// right away, in the current Space, which already holds `private`.
     fn new_background_tab(
         &mut self,
+        opener: Option<u64>,
         url: String,
         private: bool,
         window: &mut Window,
@@ -815,9 +836,16 @@ impl Browser {
             return;
         }
         let id = engine::next_id(&self.ids);
-        self.tabs.insert(0, Tab::new(id, url, private));
-        self.active += 1;
-        self.ensure_page(0, window, cx);
+        let position = opener
+            .and_then(|opener| child_position(&self.tabs, opener))
+            .unwrap_or(0);
+        let mut tab = Tab::new(id, url, private);
+        tab.opener = opener;
+        self.tabs.insert(position, tab);
+        if position <= self.active {
+            self.active += 1;
+        }
+        self.ensure_page(position, window, cx);
         self.dirty = true;
         cx.notify();
     }
@@ -910,16 +938,14 @@ impl Browser {
         .detach();
     }
 
-    /// A page WebKit opened. A `window.open` popup (a sign-in window) goes
-    /// right above its opener and hands the front back to it when it closes;
-    /// links open like any new tab. Both keep the opener's private store.
-    #[allow(clippy::too_many_arguments)]
+    /// A page WebKit opened (a `window.open` popup, a `target=_blank` link).
+    /// It goes right below its opener, which comes back to the front when it
+    /// closes, and keeps the opener's private store.
     fn opened(
         &mut self,
         opener: u64,
         id: u64,
         url: String,
-        popup: bool,
         background: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -929,7 +955,7 @@ impl Browser {
             return;
         };
         // A page in an app window opens its pages in the browser window,
-        // in the app's Space; a sign-in popup goes on top.
+        // in the app's Space, on top.
         if self.app(opener).is_some() {
             self.show_app_space(opener, window, cx);
         }
@@ -944,16 +970,13 @@ impl Browser {
         let private = index.is_some_and(|index| self.tabs[index].private);
         // Its view starts beside its opener's, which may be an app window.
         page.adopt(window, true);
-        let position = match index {
-            Some(index) if popup => index,
-            _ => 0,
-        };
+        let position = child_position(&self.tabs, opener).unwrap_or(0);
         page.set_backdrop(ui::page_color(None, self.dark));
         let mut tab = Tab::new(id, url, private);
         tab.page = Some(page);
         tab.loading = true;
         tab.revision = 1;
-        tab.opener = popup.then_some(opener);
+        tab.opener = Some(opener);
         self.tabs.insert(position, tab);
         // Lets a page opened only to start a download hand it back.
         self.popups.insert(id, opener);
@@ -1321,12 +1344,19 @@ impl Browser {
         if !tab.private {
             self.remember_closed(tab.saved.clone());
         }
+        // Closing the tab you're in takes you back to the one that opened it.
+        let opener = (index == self.active)
+            .then_some(tab.opener)
+            .flatten()
+            .and_then(|opener| self.tabs.iter().position(|tab| tab.id == opener));
         drop(tab);
         self.prune_downloads();
         if self.tabs.is_empty() && self.current_space().private {
             self.leave_private(window, cx);
         } else if self.tabs.is_empty() {
             self.new_tab(START.into(), false, window, cx);
+        } else if let Some(opener) = opener {
+            self.activate(opener, window, cx);
         } else {
             let active = if index < self.active {
                 self.active - 1
@@ -1456,7 +1486,7 @@ impl Browser {
             Duplicate => {
                 let (url, private) = (self.tab_url(index), self.tabs[index].private);
                 // Directly above the original, which is where "newer" lives.
-                self.new_tab_at(index, url, private, window, cx);
+                self.new_tab_at(index, None, url, private, window, cx);
             }
             Suspend => self.request_discard(lifecycle::Discard::Suspend(id), window, cx),
             Resume => self.ensure_page(index, window, cx),
@@ -1937,9 +1967,8 @@ impl Browser {
                 opener,
                 id,
                 url,
-                popup,
                 background,
-            } => self.opened(opener, id, url, popup, background, window, cx),
+            } => self.opened(opener, id, url, background, window, cx),
             engine::Event::Closed(id) => self.page_closed(id, window, cx),
             engine::Event::NotificationClicked(identifier) => {
                 // The page hears the click either way; its tab comes forward.
@@ -1984,10 +2013,12 @@ impl Browser {
                     .or(self.app(id).map(|app| &app.tab))
                 {
                     let popup = self.ids.get();
+                    let private = tab.private;
                     if background {
-                        self.new_background_tab(url, tab.private, window, cx);
+                        self.new_background_tab(Some(id), url, private, window, cx);
                     } else {
-                        self.new_tab(url, tab.private, window, cx);
+                        let position = child_position(&self.tabs, id).unwrap_or(0);
+                        self.new_tab_at(position, Some(id), url, private, window, cx);
                     }
                     if self.ids.get() > popup {
                         self.popups.insert(popup, id);
@@ -2731,4 +2762,38 @@ fn main() -> anyhow::Result<()> {
         cx.activate(true);
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{START, Tab, child_position};
+
+    fn tabs(list: &[(u64, Option<u64>)]) -> Vec<Tab> {
+        list.iter()
+            .map(|&(id, opener)| {
+                let mut tab = Tab::new(id, START.into(), false);
+                tab.opener = opener;
+                tab
+            })
+            .collect()
+    }
+
+    #[test]
+    fn children_open_below_their_opener_in_order() {
+        // 1 opened 3 and 4 (and 3 opened 5); 2 is unrelated.
+        let list = tabs(&[
+            (1, None),
+            (3, Some(1)),
+            (5, Some(3)),
+            (4, Some(1)),
+            (2, None),
+        ]);
+        assert_eq!(child_position(&list, 1), Some(4));
+        assert_eq!(child_position(&list, 3), Some(3));
+        assert_eq!(child_position(&list, 2), Some(5));
+        assert_eq!(child_position(&list, 9), None);
+        // A child that isn't next to its opener any more starts a new run.
+        let list = tabs(&[(1, None), (2, None), (3, Some(1))]);
+        assert_eq!(child_position(&list, 1), Some(1));
+    }
 }

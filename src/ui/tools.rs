@@ -250,7 +250,7 @@ impl Browser {
             // History stays up for the next one.
             .on_aux_click(cx.listener(move |this, event: &ClickEvent, w, cx| {
                 if event.is_middle_click() {
-                    this.new_background_tab(open.clone(), false, w, cx);
+                    this.new_background_tab(None, open.clone(), false, w, cx);
                 }
             }))
             .into_any_element()
