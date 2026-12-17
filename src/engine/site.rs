@@ -18,7 +18,7 @@ use objc2_web_kit::{
     WKSecurityOrigin, WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWindowFeatures,
 };
 use objc2::Message;
-use objc2_app_kit::{NSMenu, NSMenuItem, NSUserInterfaceItemIdentification};
+use objc2_app_kit::{NSImage, NSMenu, NSMenuItem, NSUserInterfaceItemIdentification};
 use objc2_foundation::{NSString, NSURL};
 use std::{cell::RefCell, rc::Rc};
 
@@ -212,8 +212,8 @@ impl Site {
             // renamed: its action reaches `create` and opens a tab anyway.
             if identifier == OPEN_LINK_IN_NEW_WINDOW && link.is_some() {
                 menu.removeItemAtIndex(index as NSInteger);
-                let background = self.menu_item(mtm, "Open Link in Background Tab", objc2::sel!(gradientOpenLinkInBackgroundTab:));
-                let foreground = self.menu_item(mtm, "Open Link in New Tab", objc2::sel!(gradientOpenLinkInNewTab:));
+                let background = self.menu_item(mtm, "Open Link in Background Tab", "square.on.square", objc2::sel!(gradientOpenLinkInBackgroundTab:));
+                let foreground = self.menu_item(mtm, "Open Link in New Tab", "plus.square.on.square", objc2::sel!(gradientOpenLinkInNewTab:));
                 menu.insertItem_atIndex(&background, index as NSInteger);
                 menu.insertItem_atIndex(&foreground, index as NSInteger);
             } else if identifier == OPEN_LINK_IN_NEW_WINDOW || OPENS_IN_NEW_WINDOW.contains(&identifier.as_str()) {
@@ -223,7 +223,9 @@ impl Site {
         }
     }
 
-    fn menu_item(&self, mtm: MainThreadMarker, title: &str, action: Sel) -> Retained<NSMenuItem> {
+    /// A menu item this delegate answers, with an SF Symbol like WebKit's
+    /// own items carry on macOS 26.
+    fn menu_item(&self, mtm: MainThreadMarker, title: &str, symbol: &str, action: Sel) -> Retained<NSMenuItem> {
         let item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
@@ -233,6 +235,8 @@ impl Site {
             )
         };
         unsafe { item.setTarget(Some(self)) };
+        let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(symbol), None);
+        item.setImage(image.as_deref());
         item
     }
 

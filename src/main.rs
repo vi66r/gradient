@@ -2693,6 +2693,16 @@ fn main() -> anyhow::Result<()> {
             KeyBinding::new("cmd-alt-h", menu_bar::HideOthers, None),
             KeyBinding::new("ctrl-]", NextSpace, None),
             KeyBinding::new("ctrl-[", PreviousSpace, None),
+            // The text field binds Enter, ⇧Enter and ⌘Enter but not ⇧⌘Enter,
+            // which opens the address field's entry in a tab in front.
+            KeyBinding::new(
+                &format!("{modifier}-shift-enter"),
+                gpui::component::input::Enter {
+                    secondary: true,
+                    shift: true,
+                },
+                Some("Input"),
+            ),
         ]);
         cx.bind_keys((1..=9).map(|number| {
             KeyBinding::new(
