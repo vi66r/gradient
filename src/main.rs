@@ -285,6 +285,9 @@ struct Browser {
     address_primed: bool,
     /// Where a press on the resting address began, until it clicks or drags.
     address_press: Option<Point<Pixels>>,
+    /// While ⌘↩ in the address field is handled: open in a new tab instead
+    /// of here, behind this one (`true`) or in front.
+    open_elsewhere: Option<bool>,
     discard_pending: bool,
     #[cfg(target_os = "macos")]
     termination: Option<engine::TerminationGuard>,
@@ -390,13 +393,17 @@ impl Browser {
             if matches!(event, InputEvent::Change) {
                 this.address_changed(window, cx);
             }
-            if matches!(event, InputEvent::PressEnter { .. }) {
+            if let InputEvent::PressEnter { secondary, shift } = *event {
+                // ⌘↩ opens what Enter would in a new tab behind this one and
+                // ⇧⌘↩ in front, as ⌘-click and ⇧⌘-click do with a link.
+                this.open_elsewhere = secondary.then_some(!shift);
                 if this.suggest.open {
                     this.choose_suggestion(this.suggest.selected, window, cx);
                 } else {
                     let value = input.read(cx).value().to_string();
                     this.enter_address(&value, window, cx);
                 }
+                this.open_elsewhere = None;
             }
         });
         let find_events = cx.subscribe_in(&find, window, |this, input, event, window, cx| {
@@ -479,6 +486,7 @@ impl Browser {
             dragging: None,
             address_primed: false,
             address_press: None,
+            open_elsewhere: None,
             discard_pending: false,
             #[cfg(target_os = "macos")]
             termination: None,
@@ -872,16 +880,17 @@ impl Browser {
     }
 
     /// An app link typed into the address field (`mailto:…`). Private tabs may
-    /// hand off too: like a link click, it's the user's own request.
+    /// hand off too: like a link click, it's the user's own request. Typing
+    /// it is the consent, so it opens without asking; only links a page
+    /// starts ask first.
     fn typed_app_link(&mut self, url: url::Url, window: &mut Window, cx: &mut Context<Self>) {
         let scheme = url.scheme().to_string();
         match engine::app_handler(url.as_str()) {
             engine::AppHandler::App(app) => {
-                if self.discard_pending {
-                    return;
+                self.release_address(window, cx);
+                if !engine::open_app_link(url.as_str()) {
+                    self.notice = Some(format!("{app} didn’t open the link."));
                 }
-                let detail = format!("You entered a “{scheme}:” link. {app} will open it.");
-                self.prompt_app_link(url.into(), &app, &detail, None, window, cx);
             }
             engine::AppHandler::None => {
                 self.notice = Some(format!("No app on this Mac opens “{scheme}:” links."));
@@ -1174,6 +1183,23 @@ impl Browser {
     }
 
     fn navigate(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        // ⌘↩: a new tab below this one, unless this tab is a blank one
+        // waiting for exactly this address.
+        if let Some(background) = self.open_elsewhere.take() {
+            let tab = &self.tabs[self.active];
+            let blank = tab.saved.url == START && tab.page.is_none();
+            if !blank && url != START {
+                let (id, private) = (tab.id, tab.private);
+                self.sync_address(window, cx);
+                if background {
+                    self.new_background_tab(Some(id), url, private, window, cx);
+                } else {
+                    let position = child_position(&self.tabs, id).unwrap_or(0);
+                    self.new_tab_at(position, Some(id), url, private, window, cx);
+                }
+                return;
+            }
+        }
         if url == START && self.tabs[self.active].page.is_some() {
             self.request_discard(
                 lifecycle::Discard::Start(self.tabs[self.active].id),

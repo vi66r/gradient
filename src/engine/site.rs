@@ -1,7 +1,9 @@
 //! The page's WebKit UI delegate, in front of Wry's: opens popups as Gradient
 //! pages, closes them when they ask, and asks the user before a site uses the
 //! camera, microphone, screen or location, or sends notifications. Wry's own handlers answer
-//! synchronously and can't see the frame, so they can't prompt.
+//! synchronously and can't see the frame, so they can't prompt. It also makes
+//! WebKit's context menu speak in tabs: Gradient has no "new window" for a
+//! link to open in.
 use crate::{engine::Event, permissions::Kind};
 use async_channel::Sender;
 use block2::Block;
@@ -15,7 +17,10 @@ use objc2_web_kit::{
     WKFrameInfo, WKMediaCaptureType, WKNavigationAction, WKNavigationType, WKPermissionDecision,
     WKSecurityOrigin, WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWindowFeatures,
 };
-use std::rc::Rc;
+use objc2::Message;
+use objc2_app_kit::{NSMenu, NSMenuItem, NSUserInterfaceItemIdentification};
+use objc2_foundation::{NSString, NSURL};
+use std::{cell::RefCell, rc::Rc};
 
 /// `WKNavigationAction.buttonNumber` for the middle button. WebKit reports
 /// a button mask (left 1, right 2, middle 4), not AppKit's button number.
@@ -42,7 +47,20 @@ pub struct Policy {
 pub struct Ivars {
     original: Retained<ProtocolObject<dyn WKUIDelegate>>,
     policy: Policy,
+    /// The link under the pointer when the context menu opened, for its
+    /// "Open Link in New Tab" items. A menu item only keeps a weak target, so
+    /// the delegate itself (alive as long as the page) answers them.
+    menu_link: RefCell<Option<String>>,
 }
+
+/// WebKit's identifiers for its "… in New Window" context-menu items
+/// (`WKMenuItemIdentifiers.h`).
+const OPEN_LINK_IN_NEW_WINDOW: &str = "WKMenuItemIdentifierOpenLinkInNewWindow";
+const OPENS_IN_NEW_WINDOW: [&str; 3] = [
+    "WKMenuItemIdentifierOpenImageInNewWindow",
+    "WKMenuItemIdentifierOpenMediaInNewWindow",
+    "WKMenuItemIdentifierOpenFrameInNewWindow",
+];
 
 /// WebKit's decision handler, answered exactly once: dropping it denies, so a
 /// closed tab or an undelivered prompt never leaves a request hanging.
@@ -155,12 +173,81 @@ define_class!(
             self.ask(view, origin, None, vec![Kind::Notifications], pending);
         }
 
+        // WebKit SPI (WKUIDelegatePrivate), as Safari uses to shape its menu.
+        // "Open Link in New Window" becomes New Tab and Background Tab, sent
+        // the way ⌘-click sends them; the image, video and frame items keep
+        // WebKit's action (it reaches `create` and opens a tab) under a name
+        // that says so.
+        #[unsafe(method_id(_webView:contextMenu:forElement:))]
+        unsafe fn context_menu(&self, view: &WKWebView, menu: &NSMenu, element: &AnyObject) -> Retained<NSMenu> {
+            self.adapt_menu(view, menu, element);
+            menu.retain()
+        }
+
+        #[unsafe(method(gradientOpenLinkInNewTab:))]
+        fn open_link_in_new_tab(&self, _sender: Option<&AnyObject>) {
+            self.open_menu_link(false);
+        }
+
+        #[unsafe(method(gradientOpenLinkInBackgroundTab:))]
+        fn open_link_in_background_tab(&self, _sender: Option<&AnyObject>) {
+            self.open_menu_link(true);
+        }
+
         #[unsafe(method(forwardingTargetForSelector:))]
         fn forward(&self, _selector: Sel) -> *const AnyObject { &*self.ivars().original as *const _ as *const AnyObject }
     }
 );
 
 impl Site {
+    fn adapt_menu(&self, view: &WKWebView, menu: &NSMenu, element: &AnyObject) {
+        let link = link_under_pointer(element).filter(|url| link_may_open(view, url));
+        *self.ivars().menu_link.borrow_mut() = link.clone();
+        let mtm = MainThreadMarker::new().unwrap();
+        let items = menu.itemArray();
+        for index in (0..items.count()).rev() {
+            let item = items.objectAtIndex(index);
+            let identifier = item.identifier().map(|id| id.to_string()).unwrap_or_default();
+            // Without the link (the SPI changed), WebKit's own item stays,
+            // renamed: its action reaches `create` and opens a tab anyway.
+            if identifier == OPEN_LINK_IN_NEW_WINDOW && link.is_some() {
+                menu.removeItemAtIndex(index as NSInteger);
+                let background = self.menu_item(mtm, "Open Link in Background Tab", objc2::sel!(gradientOpenLinkInBackgroundTab:));
+                let foreground = self.menu_item(mtm, "Open Link in New Tab", objc2::sel!(gradientOpenLinkInNewTab:));
+                menu.insertItem_atIndex(&background, index as NSInteger);
+                menu.insertItem_atIndex(&foreground, index as NSInteger);
+            } else if identifier == OPEN_LINK_IN_NEW_WINDOW || OPENS_IN_NEW_WINDOW.contains(&identifier.as_str()) {
+                let title = item.title().to_string().replace("New Window", "New Tab");
+                item.setTitle(&NSString::from_str(&title));
+            }
+        }
+    }
+
+    fn menu_item(&self, mtm: MainThreadMarker, title: &str, action: Sel) -> Retained<NSMenuItem> {
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(title),
+                Some(action),
+                &NSString::from_str(""),
+            )
+        };
+        unsafe { item.setTarget(Some(self)) };
+        item
+    }
+
+    fn open_menu_link(&self, background: bool) {
+        let Some(url) = self.ivars().menu_link.borrow_mut().take() else {
+            return;
+        };
+        let policy = &self.ivars().policy;
+        let _ = policy.events.try_send(Event::NewTab {
+            id: policy.id,
+            url,
+            background,
+        });
+    }
+
     /// Only the tab's own site may ask. WebKit names the top page's origin
     /// even for an embedded frame's device request, so the frame's own origin
     /// must match too: a frame from elsewhere is denied without a prompt. A
@@ -224,10 +311,46 @@ impl Site {
             let object = Self::alloc(mtm).set_ivars(Ivars {
                 original: view.UIDelegate().expect("Wry installs a UI delegate"),
                 policy,
+                menu_link: RefCell::new(None),
             });
             let delegate: Retained<Self> = msg_send![super(object), init];
             view.setUIDelegate(Some(ProtocolObject::from_ref(&*delegate)));
             delegate
         }
     }
+}
+
+/// The link a context menu was opened on, from WebKit's element info
+/// (`_WKContextMenuElementInfo.hitTestResult.absoluteLinkURL`, SPI). `None`
+/// when WebKit lacks either selector or there is no link.
+fn link_under_pointer(element: &AnyObject) -> Option<String> {
+    unsafe {
+        let has: bool = msg_send![element, respondsToSelector: objc2::sel!(hitTestResult)];
+        if !has {
+            return None;
+        }
+        let result: Option<Retained<AnyObject>> = msg_send![element, hitTestResult];
+        let result = result?;
+        let has: bool = msg_send![&*result, respondsToSelector: objc2::sel!(absoluteLinkURL)];
+        if !has {
+            return None;
+        }
+        let url: Option<Retained<NSURL>> = msg_send![&*result, absoluteLinkURL];
+        url?.absoluteString().map(|url| url.to_string())
+    }
+}
+
+/// What ⌘-click would allow: a web address, or a local file only from a
+/// local page.
+fn link_may_open(view: &WKWebView, url: &str) -> bool {
+    if url.is_empty() || url == "about:blank" || !crate::model::allowed_navigation(url) {
+        return false;
+    }
+    if !crate::model::is_file_url(url) {
+        return true;
+    }
+    let page = unsafe { view.URL() }
+        .and_then(|url| url.absoluteString())
+        .map(|url| url.to_string());
+    crate::model::file_navigation_allowed(url, false, page.as_deref())
 }
