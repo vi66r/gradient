@@ -353,6 +353,22 @@ pub const MAX_SPACES: usize = 32;
 /// Longest Space name, in characters.
 pub const SPACE_NAME_MAX: usize = 40;
 
+/// Where a Space's window puts its tabs: in the sidebar with the address
+/// and navigation above them, or along the top over a toolbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Layout {
+    #[default]
+    Sidebar,
+    Top,
+}
+
+impl Layout {
+    pub fn is_sidebar(&self) -> bool {
+        *self == Layout::Sidebar
+    }
+}
+
 /// A Space as saved: its own website data (`id` names the WebKit data store),
 /// tabs and color. The Private Space is never saved.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -360,6 +376,9 @@ pub struct SavedSpace {
     pub id: String,
     pub name: String,
     pub color: u8,
+    /// Saved only when it isn't the sidebar, so older files read the same.
+    #[serde(default, skip_serializing_if = "Layout::is_sidebar")]
+    pub layout: Layout,
     pub tabs: Vec<SavedTab>,
     pub active: usize,
     /// Pages open in their own app windows, which reopen with the Space.
@@ -385,6 +404,7 @@ impl SavedSpace {
             id: uuid::Uuid::from_bytes(profile).to_string(),
             name: "Personal".into(),
             color: 0,
+            layout: Layout::Sidebar,
             tabs,
             active,
             apps: Vec::new(),

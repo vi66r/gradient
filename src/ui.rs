@@ -1,4 +1,5 @@
 use crate::*;
+use crate::layout::Arrangement;
 
 mod tools;
 
@@ -77,6 +78,17 @@ thread_local! {
 pub(crate) fn sidebar_width() -> f32 {
     SIDEBAR_WIDTH.with(|width| width.get())
 }
+
+thread_local! {
+    /// How far down the window the page card starts, as last drawn.
+    static CARD_TOP: std::cell::Cell<f32> = const { std::cell::Cell::new(CONTROL_ZONE) };
+}
+
+/// The page card's top edge in the window now: under the toolbar, under the
+/// tab strip and toolbar, or near the top in the sidebar layout.
+pub(crate) fn card_top() -> f32 {
+    CARD_TOP.with(|top| top.get())
+}
 /// Matches the native page host's corner radius in engine.rs.
 /// The page card sits below the toolbar and runs flush to the window's right
 /// and bottom edges. Its top corners and its sidebar-facing bottom corner are
@@ -94,33 +106,53 @@ const R_BUTTON: f32 = 10.;
 const MEDIA_STRIP: f32 = 30.;
 /// The find bar's width when open; it eases open from nothing.
 const FIND_BAR: f32 = 264.;
+/// The address field's width while typing in the sidebar layout, where it
+/// widens over the page.
+const WIDE_ADDRESS: f32 = 520.;
 /// The suggestions list's radius: the pill's curve, a step tighter.
 const R_LIST: f32 = 14.;
 const FAST: Duration = Duration::from_millis(140);
 const NORMAL: Duration = Duration::from_millis(200);
+
+mod layouts;
 
 fn hsla(color: u32) -> Hsla {
     rgb(color).into()
 }
 
 impl Browser {
+    /// How chrome follows a change: the layout toggle's move, else `base`.
+    fn chrome_motion(&self, base: Duration) -> Transition {
+        if self.moving.is_some() {
+            Transition::new(crate::layout::MOVE).ease(ease_out_quint())
+        } else {
+            Transition::new(base)
+        }
+    }
+
     /// The sidebar: full, or compact (square icons). It glides between the
     /// two widths.
     fn sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let compact = self.settings.compact_sidebar;
+        let full = if compact { COMPACT } else { SIDEBAR };
+        let top = self.arrangement() == Arrangement::Top;
         let width = motion::transition(
-            "sidebar-width",
-            if compact { COMPACT } else { SIDEBAR },
-            Transition::new(NORMAL),
+            format!("sidebar-width-{}", self.layout_epoch),
+            if top { 0. } else { full },
+            self.chrome_motion(NORMAL),
             window,
             cx,
         );
         SIDEBAR_WIDTH.with(|now| now.set(width));
+        if width < 0.5 {
+            return div().into_any_element();
+        }
         div()
             .w(px(width))
             .h_full()
             .flex_shrink_0()
             .overflow_hidden()
+            .opacity((width / full).clamp(0., 1.))
             .child(if compact {
                 self.compact_sidebar(window, cx)
             } else {
@@ -138,28 +170,9 @@ impl Browser {
             .w(px(SIDEBAR))
             .flex_shrink_0()
             .h_full()
-            // The traffic lights' row, with the toggle at the tab cells'
-            // right edge.
-            .child(
-                div()
-                    .id("sidebar-titlebar")
-                    .h(px(CONTROL_ZONE))
-                    .flex_shrink_0()
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .on_mouse_down(MouseButton::Left, move_window)
-                    .child(
-                        icon_button(
-                            "sidebar-toggle",
-                            "Collapse Sidebar",
-                            IconName::PanelLeftClose,
-                            p,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
-                    ),
-            )
+            // The traffic lights' row with navigation, then the address.
+            .child(self.sidebar_head(cx))
+            .child(self.sidebar_address(window, cx))
             .child(
                 div()
                     .id("tab-list")
@@ -912,7 +925,7 @@ impl Browser {
                     this.close(index, w, cx);
                 }
             }));
-        self.reorderable(row, tab.id, title.clone(), p, cx)
+        self.reorderable(row, tab.id, title.clone(), false, p, cx)
             // Acts on this tab without switching to it, as in Safari.
             .on_mouse_down(
                 MouseButton::Right,
@@ -1250,7 +1263,7 @@ impl Render for Browser {
             cx,
         );
         // Once the list has faded out, the live page takes its picture's place.
-        if !self.suggest.open && reveal < 0.01 {
+        if !self.covering() && reveal < 0.01 {
             self.suggest.cover = suggest::Cover::None;
         }
         let tool_view = self.tool.map(|tool| -> (AnyElement, SharedString) {
@@ -1270,8 +1283,22 @@ impl Render for Browser {
         let (content, key): (AnyElement, SharedString) = if let Some(view) = tool_view {
             view
         } else if let Some(image) = covered {
+            let settling = matches!(self.moving, Some(crate::layout::Move::Settling));
+            let page = tab.page.clone().filter(|_| settling);
             (
-                self.page_picture(image, reveal, cx),
+                div()
+                    .size_full()
+                    .relative()
+                    .child(self.page_picture(image, reveal, cx))
+                    .children(page.map(|page| {
+                        canvas(
+                            move |bounds, window, _| page.place_hidden(bounds, window.scale_factor()),
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full()
+                    }))
+                    .into_any_element(),
                 format!("page-{}", tab.id).into(),
             )
         } else if let Some(page) = &tab.page {
@@ -1302,6 +1329,14 @@ impl Render for Browser {
             )
             .into_any_element()
         };
+        // The theme's caret is a fixed primary; the chrome's ink reads on
+        // the veil in every Space color.
+        let caret: Hsla = rgb(p.ink).into();
+        if cx.theme().caret != caret {
+            Theme::global_mut(cx).caret = caret;
+        }
+        let full_width = self.arrangement() == Arrangement::Top;
+        engine::set_card_corner(!full_width);
         div()
             .key_context("Browser")
             .track_focus(&self.focus)
@@ -1421,6 +1456,7 @@ impl Render for Browser {
             .on_action(cx.listener(|this, _: &ClearHistory, w, cx| this.clear_history(w, cx)))
             .on_action(cx.listener(|this, _: &PopOut, w, cx| this.pop_out(this.active, w, cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+            .on_action(cx.listener(|this, _: &ToggleLayout, w, cx| this.toggle_layout(w, cx)))
             .on_action(cx.listener(|_, _: &menu_bar::About, _, _| crate::engine::show_about()))
             .on_action(cx.listener(|_, _: &menu_bar::Hide, _, cx| cx.hide()))
             .on_action(cx.listener(|_, _: &menu_bar::HideOthers, _, cx| cx.hide_other_apps()))
@@ -1444,7 +1480,8 @@ impl Render for Browser {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .child(self.control_zone(p, window, cx))
+                    .child(self.top_chrome(p, window, cx))
+                    .children(self.download_shelf(window, cx))
                     .child(
                         div()
                             .flex_1()
@@ -1454,9 +1491,9 @@ impl Render for Browser {
                             .overflow_hidden()
                             .rounded_tl(px(CARD_RADIUS))
                             .rounded_tr(px(CARD_RADIUS))
-                            .rounded_bl(px(CARD_RADIUS))
+                            // Full width, the window's corner rounds it.
+                            .when(!full_width, |card| card.rounded_bl(px(CARD_RADIUS)).border_l_1())
                             .bg(rgb(p.card))
-                            .border_l_1()
                             .border_t_1()
                             .border_color(panel_edge(self.dark))
                             .shadow(panel_shadow(self.dark))
@@ -1591,6 +1628,48 @@ fn panel_shadow(dark: bool) -> Vec<BoxShadow> {
 }
 
 impl Browser {
+    /// What sits above the page card: the tab strip and toolbar (tabs on
+    /// top), the toolbar (compact sidebar), or a margin (sidebar layout).
+    /// Its height moves with the layout toggle; whatever doesn't fit is
+    /// clipped from the top, so rows slide in and out from above.
+    fn top_chrome(&self, p: Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        const MARGIN: f32 = 8.;
+        let arrangement = self.arrangement();
+        let target = match arrangement {
+            Arrangement::Sidebar => MARGIN,
+            Arrangement::Classic => CONTROL_ZONE,
+            Arrangement::Top => 2. * CONTROL_ZONE,
+        };
+        let height = motion::transition(
+            format!("card-top-{}", self.layout_epoch),
+            target,
+            self.chrome_motion(NORMAL),
+            window,
+            cx,
+        );
+        CARD_TOP.with(|top| top.set(height));
+        let area = div()
+            .id("top-chrome")
+            .h(px(height))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .justify_end()
+            .on_mouse_down(MouseButton::Left, move_window);
+        if height < MARGIN + 0.5 {
+            return area.into_any_element();
+        }
+        let shown = ((height - MARGIN) / (2. * CONTROL_ZONE - MARGIN)).clamp(0., 1.);
+        if arrangement == Arrangement::Classic {
+            return area.child(self.control_zone(p, window, cx)).into_any_element();
+        }
+        area.opacity(shown)
+            .child(self.tab_strip(window, cx))
+            .child(self.control_zone(p, window, cx))
+            .into_any_element()
+    }
+
     /// The toolbar's solid surface (for the suggestions list), its ink, and
     /// whether that ink is light. The toolbar is chrome over the Space's
     /// frosted veil, so it never takes the page's color.
@@ -1609,19 +1688,11 @@ impl Browser {
     ) -> impl IntoElement + use<> {
         let tab = &self.tabs[self.active];
         let (background, ink, over_dark) = self.toolbar_look(p);
-        // The theme's caret is a fixed primary; the toolbar's ink reads on
-        // the veil in every Space color.
-        let caret: Hsla = rgb(ink).into();
-        if cx.theme().caret != caret {
-            Theme::global_mut(cx).caret = caret;
-        }
         // Hover washes that work on any Space color.
         let wash = if over_dark { 0xffffff1f } else { 0x0000000f };
         let live = tab.page.is_some() && self.tool.is_none();
         let addressed = tab.saved.url != START;
         let copied = self.copy_feedback == Some(CopyTarget::Address);
-        let (can_back, can_forward) = tab.page.as_ref().map_or((false, false), |page| page.can_go());
-        let stoppable = live && tab.loading;
         div()
             .id("control-zone")
             .h(px(CONTROL_ZONE))
@@ -1634,7 +1705,7 @@ impl Browser {
             .text_color(rgb(ink))
             // The compact sidebar's traffic lights leave it no room for its
             // toggle, so it leads the toolbar.
-            .when(self.settings.compact_sidebar, |bar| {
+            .when(self.arrangement() == Arrangement::Classic, |bar| {
                 bar.child(
                     toolbar_button(
                         "sidebar-expand",
@@ -1645,33 +1716,8 @@ impl Browser {
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
                 )
             })
-            .child(
-                toolbar_command("back", "Back", IconName::ChevronLeft, wash, Box::new(Back), can_back)
-                    .when(can_back, |b| b.on_click(cx.listener(|this, _, _, _| this.history(false)))),
-            )
-            .child(
-                toolbar_command(
-                    "forward",
-                    "Forward",
-                    IconName::ChevronRight,
-                    wash,
-                    Box::new(Forward),
-                    can_forward,
-                )
-                .when(can_forward, |b| b.on_click(cx.listener(|this, _, _, _| this.history(true)))),
-            )
-            .child(if stoppable {
-                toolbar_button("stop", "Stop", IconName::X, wash).on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(page) = &this.tabs[this.active].page {
-                        page.stop();
-                    }
-                    cx.notify();
-                }))
-            } else {
-                toolbar_command("reload", "Reload", IconName::RotateCw, wash, Box::new(Reload), true)
-                    .on_click(cx.listener(|this, _, w, cx| this.reload(w, cx)))
-            })
-            .child(self.address(Glass { over_dark }, window, cx))
+            .children(self.nav_buttons(wash, cx))
+            .child(self.address(Glass { over_dark }, false, window, cx))
             .child(div().flex_1().h_full())
             .when(live && !zoom::is_actual_size(tab.zoom), |strip| {
                 strip.child(
@@ -1704,7 +1750,10 @@ impl Browser {
                         ),
                 )
             })
-            .children(self.find_bar(Glass { over_dark }, wash, window, cx))
+            .children(
+                self.find_bar(Glass { over_dark }, wash, FIND_BAR, window, cx)
+                    .map(|bar| div().mx_1().child(bar)),
+            )
             .when(addressed && self.tool.is_none(), |strip| {
                 strip.child(self.share_button(p, wash, cx))
             })
@@ -1723,7 +1772,7 @@ impl Browser {
                             IconName::Copy
                         },
                         wash,
-                        Box::new(CopyUrl),
+                        Some(Box::new(CopyUrl)),
                         true,
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.copy_url(cx)))
@@ -1736,7 +1785,7 @@ impl Browser {
             })
             .when(live, |strip| {
                 strip.child(
-                    toolbar_command("inspector", "Inspect page", IconName::Code, wash, Box::new(Inspect), true).on_click(
+                    toolbar_command("inspector", "Inspect page", IconName::Code, wash, Some(Box::new(Inspect)), true).on_click(
                         cx.listener(|this, _, _, _| {
                             if let Some(page) = &this.tabs[this.active].page {
                                 page.raw.open_devtools();
@@ -1911,6 +1960,7 @@ impl Browser {
         &self,
         glass: Glass,
         wash: u32,
+        width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -1936,9 +1986,8 @@ impl Browser {
             div()
                 .id("find")
                 .flex_shrink_0()
-                .w(px(FIND_BAR * reveal))
+                .w(px(width * reveal))
                 .h(px(30.))
-                .mx_1()
                 .overflow_hidden()
                 .rounded_full()
                 .bg(glass.fill(reveal))
@@ -1948,7 +1997,7 @@ impl Browser {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()
-                        .w(px(FIND_BAR - 2.))
+                        .w(px(width - 2.))
                         .h_full()
                         .flex()
                         .items_center()
@@ -2002,7 +2051,16 @@ impl Browser {
     /// cross-fades, and both states share one layout so nothing jumps.
     /// Dragging the resting address moves the window, since it covers most
     /// of the toolbar's drag area.
-    fn address(&self, glass: Glass, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    /// The address field. In the toolbar, a pill; in the sidebar
+    /// (`sidebar`), a field the column's width that widens over the page
+    /// while you type, with the page actions behind its ⋯.
+    fn address(
+        &self,
+        glass: Glass,
+        sidebar: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let tab = &self.tabs[self.active];
         let editing = self.address.read(cx).focus_handle(cx).is_focused(window);
         let lift = motion::transition(
@@ -2017,21 +2075,51 @@ impl Browser {
         let presence = if editing { lift } else { 1. - lift };
         let field = div()
             .id("address")
-            // Its own width, giving way first when the toolbar runs short;
-            // the spacer after it takes what's left over.
-            .w(px(640.))
-            .flex_shrink(1.)
-            .min_w(px(120.))
-            .h(px(30.))
-            .ml(px(6.))
-            .mr_1()
             .flex()
             .items_center()
-            .rounded_full()
-            .bg(glass.field_fill(lift))
             .border_1()
-            .border_color(glass.field_edge(lift))
-            .shadow(glass.shadow(lift));
+            .map(|field| {
+                if sidebar && editing {
+                    // Over the page's picture: solid, lifted like the list.
+                    let (background, _, _) = self.toolbar_look(palette(self.dark));
+                    field
+                        .w(px(WIDE_ADDRESS))
+                        .h(px(34.))
+                        .rounded(px(R_CONTROL))
+                        .bg(glass.solid(background))
+                        .border_color(glass.edge(1.))
+                        .shadow(glass.drop_shadow(1.))
+                } else if sidebar {
+                    field
+                        .w_full()
+                        .h(px(34.))
+                        .rounded(px(R_CONTROL))
+                        .bg(glass.field_fill(0.))
+                        .border_color(glass.field_edge(0.))
+                } else {
+                    // Its own width, giving way first when the toolbar runs
+                    // short; the spacer after it takes what's left over.
+                    field
+                        .w(px(640.))
+                        .flex_shrink(1.)
+                        .min_w(px(120.))
+                        .h(px(30.))
+                        .ml(px(6.))
+                        .mr_1()
+                        .rounded_full()
+                        .bg(glass.field_fill(lift))
+                        .border_color(glass.field_edge(lift))
+                        .shadow(glass.shadow(lift))
+                }
+            });
+        // In the sidebar, where the field sits, so the widened one can
+        // start there.
+        let slot = self.address_slot.clone();
+        let mark_slot = move || {
+            canvas(move |area, _, _| slot.set(area), |_, _, _, _| {})
+                .absolute()
+                .size_full()
+        };
         let content = div()
             .size_full()
             .min_w_0()
@@ -2078,7 +2166,20 @@ impl Browser {
                             .prefix(Icon::new(IconName::Search).size_3p5().opacity(0.6)),
                     ),
                 )
-                .into_any_element();
+                .map(|field| {
+                    if !sidebar {
+                        return field.into_any_element();
+                    }
+                    let origin = self.address_slot.get().origin;
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(px(34.))
+                        .flex_shrink_0()
+                        .child(mark_slot())
+                        .child(deferred(anchored().position(origin).child(field)).with_priority(1))
+                        .into_any_element()
+                });
         }
         let url = &tab.saved.url;
         let (icon, text, placeholder) = if url == START {
@@ -2104,9 +2205,11 @@ impl Browser {
         };
         let loading = tab.loading && self.tool.is_none();
         let accent = palette(self.dark).accent;
+        let zoomed = sidebar && tab.page.is_some() && !zoom::is_actual_size(tab.zoom);
         field
             .cursor_text()
             .relative()
+            .when(sidebar, |field| field.child(mark_slot()))
             // Progress runs along the field's lower edge, inside its curve.
             .when(loading, |field| {
                 field.child(
@@ -2147,7 +2250,33 @@ impl Browser {
                             .text_size(px(13.))
                             .when(placeholder, |d| d.opacity(0.55))
                             .child(text),
-                    ),
+                    )
+                    .when(sidebar, |content| {
+                        content
+                            .pr(px(4.))
+                            .child(div().flex_1())
+                            .when(zoomed, |content| {
+                                content.child(
+                                    div()
+                                        .id("zoom-level")
+                                        .flex_shrink_0()
+                                        .px_1()
+                                        .rounded(px(6.))
+                                        .cursor_pointer()
+                                        .text_size(px(11.5))
+                                        .opacity(0.7)
+                                        .hover(|s| s.opacity(1.))
+                                        .tooltip(placed(|| Tooltip::new("Actual size").action(&ActualSize, None)))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.zoom_by(None, cx);
+                                        }))
+                                        .child(format!("{}%", (tab.zoom * 100.).round())),
+                                )
+                            })
+                            .child(self.more_button(cx))
+                    }),
             )
             .on_mouse_down(
                 MouseButton::Left,
@@ -2193,20 +2322,26 @@ impl Browser {
     ) -> AnyElement {
         let radius = px(CARD_RADIUS - 1.);
         let veil = if self.dark { 0.14 } else { 0.035 };
+        // Where the picture doesn't reach (the card grew during a layout
+        // move), the page's own color carries on.
+        let ground = page_color(self.tabs[self.active].tint, self.dark);
         div()
             .id("page-picture")
             .size_full()
             .relative()
             .overflow_hidden()
+            .bg(rgb(ground))
             .rounded_tl(radius)
             .rounded_tr(radius)
             .rounded_bl(radius)
             .children(image.map(|image| {
-                img(image)
-                    .size_full()
-                    .rounded_tl(radius)
-                    .rounded_tr(radius)
-                    .rounded_bl(radius)
+                let picture = img(image).rounded_tl(radius).rounded_tr(radius).rounded_bl(radius);
+                // At the page's own size, from the top left, so it doesn't
+                // stretch while the card changes size during a layout move.
+                match self.picture_size {
+                    Some(size) => picture.flex_shrink_0().w(size.width).h(size.height),
+                    None => picture.size_full(),
+                }
             }))
             .child(
                 div()
@@ -2505,9 +2640,9 @@ fn toolbar_button(id: &'static str, title: &str, icon: IconName, wash: u32) -> S
 fn toolbar_command(
     id: &'static str,
     title: &str,
-    icon: IconName,
+    icon: impl Into<Icon>,
     wash: u32,
-    action: Box<dyn Action>,
+    action: Option<Box<dyn Action>>,
     enabled: bool,
 ) -> Stateful<Div> {
     let tip: SharedString = title.to_string().into();
@@ -2532,9 +2667,15 @@ fn toolbar_command(
                 button.opacity(0.28)
             }
         })
-        .tooltip(placed(move || Tooltip::new(tip.clone()).action(action.as_ref(), None)))
+        .tooltip(placed(move || {
+            let tip = Tooltip::new(tip.clone());
+            match &action {
+                Some(action) => tip.action(action.as_ref(), None),
+                None => tip,
+            }
+        }))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(Icon::new(icon).size_4())
+        .child(icon.into().size_4())
 }
 
 /// `toolbar_button` at another size; smaller ones nest inside pills.
@@ -3142,7 +3283,7 @@ impl Browser {
                     this.close(index, w, cx);
                 }
             }));
-        self.reorderable(square, id, title, p, cx).on_mouse_down(
+        self.reorderable(square, id, title, false, p, cx).on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
@@ -3229,6 +3370,7 @@ impl Browser {
         cell: Stateful<Div>,
         id: u64,
         title: SharedString,
+        horizontal: bool,
         p: Palette,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -3254,7 +3396,12 @@ impl Browser {
                     }
                     let dragged = event.drag(cx).id;
                     this.dragging = Some(dragged);
-                    this.drag_tab_over(dragged, id, position.y >= event.bounds.center().y, cx);
+                    let after = if horizontal {
+                        position.x >= event.bounds.center().x
+                    } else {
+                        position.y >= event.bounds.center().y
+                    };
+                    this.drag_tab_over(dragged, id, after, cx);
                 }),
             )
             .on_drop(cx.listener(|this, _: &DraggedTab, _, cx| {
@@ -3324,9 +3471,12 @@ impl Render for Placed {
         );
         let tip = div().absolute().whitespace_nowrap().child(self.tip.clone());
         let sidebar = sidebar_width();
-        let tip = if x >= sidebar && y < CONTROL_ZONE {
-            // The toolbar: beside the pointer, past the button it's on.
-            let middle = CONTROL_ZONE / 2. - y;
+        let chrome = if x >= sidebar { card_top() } else { CONTROL_ZONE };
+        let tip = if y < chrome {
+            // Toolbar rows (and the sidebar's head row): beside the
+            // pointer, past the button it's on, centred on its row.
+            let row = (y / CONTROL_ZONE).floor();
+            let middle = row * CONTROL_ZONE + CONTROL_ZONE / 2. - y;
             let tip = tip.top(px(middle - 30.)).h(px(60.)).flex().items_center();
             if x > width / 2. {
                 tip.right(px(14.))

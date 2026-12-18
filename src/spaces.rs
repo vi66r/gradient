@@ -9,7 +9,7 @@
 //! fields under the outgoing Space and swaps in the incoming Space's. Parked
 //! pages keep running; `tab_mut` finds their tabs for engine events.
 use crate::model::{
-    MAX_SPACES, SPACE_COLORS, SPACE_NAME_MAX, START, SavedSpace, SavedTab, Session,
+    Layout, MAX_SPACES, SPACE_COLORS, SPACE_NAME_MAX, START, SavedSpace, SavedTab, Session,
 };
 use crate::{Browser, Tab, engine, lifecycle, model};
 use gpui::{Action, App, Context, Pixels, Point, PromptLevel, Window};
@@ -22,6 +22,9 @@ pub(crate) struct Space {
     pub name: String,
     pub color: u8,
     pub private: bool,
+    /// Tabs in the sidebar or along the top. The Private Space takes the
+    /// layout of the Space it was opened from.
+    pub layout: Layout,
 }
 
 /// A Space that isn't on screen. Its pages keep running.
@@ -117,6 +120,7 @@ pub(crate) fn restore_session(session: Session) -> Restored {
             name: saved.name,
             color: saved.color,
             private: false,
+            layout: saved.layout,
         });
         if index == current {
             restored.tabs = tabs;
@@ -217,6 +221,9 @@ impl Browser {
             .parked
             .remove(&self.spaces[index].id)
             .unwrap_or_default();
+        if self.spaces[previous].layout != self.spaces[index].layout {
+            self.layout_epoch += 1;
+        }
         self.space = index;
         self.profile = self.spaces[index].id;
         self.tabs = incoming.tabs;
@@ -303,14 +310,19 @@ impl Browser {
             return;
         }
         self.before_private = Some(self.current_space().id);
+        let layout = self.current_space().layout;
         let index = match self.spaces.iter().position(|space| space.private) {
-            Some(index) => index,
+            Some(index) => {
+                self.spaces[index].layout = layout;
+                index
+            }
             None => {
                 self.spaces.push(Space {
                     id: new_id(),
                     name: "Private".into(),
                     color: 0,
                     private: true,
+                    layout,
                 });
                 // Before its first page joins the controller.
                 self.apply_private_extensions(cx);
@@ -375,6 +387,7 @@ impl Browser {
                 name,
                 color,
                 private: false,
+                layout: self.current_space().layout,
             },
         );
         if position <= self.space {
@@ -711,6 +724,7 @@ impl Browser {
                 id: uuid::Uuid::from_bytes(space.id).to_string(),
                 name: space.name.clone(),
                 color: space.color,
+                layout: space.layout,
                 active: active.min(saved.len() - 1),
                 tabs: saved,
                 apps,

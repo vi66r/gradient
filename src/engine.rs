@@ -690,6 +690,9 @@ pub struct Page {
     /// window; see `round_host`.
     #[cfg(target_os = "macos")]
     card: Cell<bool>,
+    /// The card's bottom-left corner as last clipped; see `set_card_corner`.
+    #[cfg(target_os = "macos")]
+    rounded_corner: Cell<bool>,
 }
 
 impl Drop for Page {
@@ -1001,6 +1004,8 @@ impl Page {
             agent_trusted: Cell::new(false),
             glow: std::cell::RefCell::new(None),
             card: Cell::new(true),
+            #[cfg(target_os = "macos")]
+            rounded_corner: Cell::new(true),
         }))
     }
 
@@ -1435,7 +1440,26 @@ impl Page {
         }
     }
 
+    /// Where the page was last placed, in window coordinates.
+    pub fn bounds(&self) -> Bounds<Pixels> {
+        self.bounds.get()
+    }
+
+    /// Moves the page to `bounds` and shows it.
     pub fn place(self: &Rc<Self>, bounds: Bounds<Pixels>, scale: f32) {
+        self.position(bounds, scale);
+        if !self.visible.replace(true) {
+            let _ = self.raw.set_visible(true);
+        }
+    }
+
+    /// Moves the page without showing it, so it lays out at its new size
+    /// behind its picture before it's shown.
+    pub fn place_hidden(self: &Rc<Self>, bounds: Bounds<Pixels>, scale: f32) {
+        self.position(bounds, scale);
+    }
+
+    fn position(self: &Rc<Self>, bounds: Bounds<Pixels>, scale: f32) {
         #[cfg(target_os = "macos")]
         if native_host_needs_update(self, bounds) && !self.attaching.replace(true) {
             let page = self.clone();
@@ -1449,6 +1473,13 @@ impl Page {
                     page.attaching.set(false);
                 })
                 .detach();
+        }
+        #[cfg(target_os = "macos")]
+        if self.card.get() && self.rounded_corner.get() != CARD_CORNER.get() {
+            self.rounded_corner.set(CARD_CORNER.get());
+            if let Some(host) = self.host.borrow().as_ref() {
+                round_host(&host.0, true);
+            }
         }
         if self.bounds.replace(bounds) != bounds {
             #[cfg(target_os = "macos")]
@@ -1488,9 +1519,6 @@ impl Page {
             }
             #[cfg(not(target_os = "macos"))]
             let _ = self.raw.set_bounds(rect);
-        }
-        if !self.visible.replace(true) {
-            let _ = self.raw.set_visible(true);
         }
     }
 }
@@ -1558,7 +1586,7 @@ fn native_host_needs_update(page: &Page, bounds: Bounds<Pixels>) -> bool {
     if container.class() != NSView::class() {
         return true;
     }
-    host.0.isHidden() || host.0.frame() != native_frame(&container, bounds)
+    host.0.isHidden() == page.visible.get() || host.0.frame() != native_frame(&container, bounds)
 }
 
 #[cfg(target_os = "macos")]
@@ -1871,9 +1899,26 @@ fn native_window(window: &Window) -> Option<objc2::rc::Retained<objc2_app_kit::N
     view.window()
 }
 
+#[cfg(target_os = "macos")]
+thread_local! {
+    /// Whether the card rounds its bottom-left corner: beside a sidebar it
+    /// does; full width (tabs on top) the window's corner does.
+    static CARD_CORNER: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Sets whether pages' cards round their bottom-left corner (see
+/// `CARD_CORNER`); each page reclips on its next placement.
+pub fn set_card_corner(rounded: bool) {
+    #[cfg(target_os = "macos")]
+    CARD_CORNER.set(rounded);
+    #[cfg(not(target_os = "macos"))]
+    let _ = rounded;
+}
+
 /// Clips the page's host. In the browser window it's the card: rounded at
-/// the top and bottom-left, with the window's corner rounding the
-/// bottom-right. In an app window the window's own corners do it all.
+/// the top and bottom-left (unless it runs full width), with the window's
+/// corner rounding the bottom-right. In an app window the window's own
+/// corners do it all.
 #[cfg(target_os = "macos")]
 fn round_host(host: &objc2_app_kit::NSView, card: bool) {
     let layer: *mut objc2::runtime::AnyObject = unsafe { objc2::msg_send![host, layer] };
@@ -1889,7 +1934,7 @@ fn round_host(host: &objc2_app_kit::NSView, card: bool) {
     let (radius, corners) = if card {
         (
             f64::from(crate::ui::CARD_RADIUS - 1.),
-            BOTTOM_LEFT | TOP_LEFT | TOP_RIGHT,
+            TOP_LEFT | TOP_RIGHT | if CARD_CORNER.get() { BOTTOM_LEFT } else { 0 },
         )
     } else {
         (0., 0)

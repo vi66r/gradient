@@ -11,7 +11,7 @@ use crate::{
     FindNext, FindPrevious, FocusAddress, Forward, Inspect, NewPrivateTab, NewSpace, NewTab,
     NextSpace, NextTab, OpenFile, PopIn, PopOut, PreviousSpace, PreviousTab, Print, Quit, Reload,
     RenameSpace, ReopenTab, RequestLab, ShowHistory, ShowSettings, SitePermissions, TabCommand,
-    TabMenu, ToggleAgent, ToggleSidebar, ZoomIn, ZoomOut, model, spaces,
+    TabMenu, ToggleAgent, ToggleLayout, ToggleSidebar, ZoomIn, ZoomOut, model, spaces,
 };
 use gpui::component::input;
 use gpui::{Action, Context, Menu, MenuItem, OsAction, SystemMenuType, Window, actions};
@@ -41,6 +41,7 @@ pub(crate) struct MenuState {
     spaces: Vec<String>,
     space: usize,
     compact: bool,
+    top: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -94,6 +95,7 @@ impl Browser {
             spaces: self.spaces.iter().map(|space| space.name.clone()).collect(),
             space: self.space,
             compact: self.settings.compact_sidebar,
+            top: self.current_space().layout == model::Layout::Top,
         }
     }
 
@@ -226,6 +228,14 @@ pub(crate) fn menus(state: &MenuState) -> Vec<Menu> {
         ]),
         Menu::new("View").items([
             MenuItem::action(
+                if state.top {
+                    "Tabs in Sidebar"
+                } else {
+                    "Tabs on Top"
+                },
+                ToggleLayout,
+            ),
+            MenuItem::action(
                 if state.compact {
                     "Expand Sidebar"
                 } else {
@@ -281,6 +291,7 @@ mod tests {
             spaces: vec!["Personal".into(), "Work".into()],
             space: 1,
             compact: false,
+            top: false,
         }
     }
 

@@ -9,6 +9,7 @@ mod favicon;
 mod history;
 mod history_view;
 mod http_client;
+mod layout;
 mod lifecycle;
 mod mcp;
 mod menu_bar;
@@ -73,6 +74,7 @@ actions!(
         PopOut,
         PopIn,
         ToggleSidebar,
+        ToggleLayout,
         Quit
     ]
 );
@@ -229,6 +231,14 @@ struct Browser {
     before_private: Option<[u8; 16]>,
     /// Bumped on every switch, so the tab list fades in afresh.
     space_epoch: u64,
+    /// Bumped when a Space switch changes the layout, which jumps rather
+    /// than moves (the toggle moves it; see `layout.rs`).
+    layout_epoch: u64,
+    /// A layout toggle in progress.
+    moving: Option<layout::Move>,
+    /// The address is being edited in the sidebar layout, widened over the
+    /// page (which stands behind its picture meanwhile).
+    address_wide: bool,
     /// Which side the incoming Space's tabs slide in from: -1, 0 or 1.
     space_slide: f32,
     /// The Spaces row, so a switch can bring the current Space into view.
@@ -268,6 +278,11 @@ struct Browser {
     remote: suggest::Remote,
     /// Where the address pill was last laid out, for the list beneath it.
     address_bounds: Rc<std::cell::Cell<Bounds<Pixels>>>,
+    /// Where the sidebar's address field sits; the widened field starts there.
+    address_slot: Rc<std::cell::Cell<Bounds<Pixels>>>,
+    /// The page's size when its picture was taken: the picture keeps it
+    /// while the card changes size around it.
+    picture_size: Option<Size<Pixels>>,
     focus: FocusHandle,
     events: async_channel::Sender<engine::Event>,
     store: session::Store,
@@ -383,8 +398,15 @@ impl Browser {
                 }
                 this.suggest.typed.clear();
                 this.suggest.completion.clear();
+                // In the sidebar the field widens over the page, which
+                // waits behind its picture until editing ends.
+                if this.arrangement() == layout::Arrangement::Sidebar {
+                    this.address_wide = true;
+                    this.cover_page();
+                }
             }
             if matches!(event, InputEvent::Blur) {
+                this.address_wide = false;
                 this.close_suggestions();
             }
             if matches!(event, InputEvent::Focus | InputEvent::Blur) {
@@ -450,6 +472,9 @@ impl Browser {
             space: restored.current,
             before_private: None,
             space_epoch: 0,
+            layout_epoch: 0,
+            moving: None,
+            address_wide: false,
             space_slide: 0.,
             space_scroll: ScrollHandle::new(),
             swipe: None,
@@ -474,6 +499,8 @@ impl Browser {
             suggest: Default::default(),
             remote: Default::default(),
             address_bounds: Default::default(),
+            address_slot: Default::default(),
+            picture_size: None,
             focus: cx.focus_handle(),
             events,
             store,
@@ -1882,7 +1909,10 @@ impl Browser {
                     self.record_title(id);
                 }
             }
-            engine::Event::Snapshot { id, image } => self.page_snapshot(id, image),
+            engine::Event::Snapshot { id, image } => {
+                self.page_snapshot(id, image);
+                self.picture_ready(cx);
+            }
             engine::Event::MediaChanged(id) => self.media_changed(id, cx),
             engine::Event::PageTint(id, tint, definite) => self.settle_tint(id, tint, definite, cx),
             engine::Event::Painted(id) => {

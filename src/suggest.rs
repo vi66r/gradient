@@ -668,7 +668,7 @@ impl Browser {
     }
 
     /// Asks the active page for a picture to stand in for it under the list.
-    fn cover_page(&mut self) {
+    pub(crate) fn cover_page(&mut self) {
         let tab = &self.tabs[self.active];
         let Some(page) = tab.page.as_ref().filter(|_| self.tool.is_none()) else {
             return;
@@ -677,6 +677,7 @@ impl Browser {
             Cover::Waiting(id) | Cover::Ready(id, _) if id == tab.id => {}
             _ => {
                 self.suggest.cover = Cover::Waiting(tab.id);
+                self.picture_size = Some(page.bounds().size);
                 page.snapshot(tab.id, self.events.clone());
             }
         }
@@ -687,7 +688,7 @@ impl Browser {
         if !matches!(self.suggest.cover, Cover::Waiting(waiting) if waiting == id) {
             return;
         }
-        if !self.suggest.open || self.tabs[self.active].id != id {
+        if !self.covering() || self.tabs[self.active].id != id {
             self.suggest.cover = Cover::None;
             return;
         }

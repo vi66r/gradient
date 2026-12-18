@@ -23,7 +23,7 @@ const GLIDE: f64 = 0.32;
 /// card's.
 fn card_frame(window: &Window) -> [f32; 4] {
     let main = window.bounds();
-    let top = ui::CONTROL_ZONE - STRIP;
+    let top = ui::card_top() - STRIP;
     [
         f32::from(main.origin.x) + ui::sidebar_width(),
         f32::from(main.origin.y) + top,
