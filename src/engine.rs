@@ -692,7 +692,7 @@ pub struct Page {
     card: Cell<bool>,
     /// The card's bottom-left corner as last clipped; see `set_card_corner`.
     #[cfg(target_os = "macos")]
-    rounded_corner: Cell<bool>,
+    rounded_corner: Cell<CardCorners>,
 }
 
 impl Drop for Page {
@@ -1005,7 +1005,7 @@ impl Page {
             glow: std::cell::RefCell::new(None),
             card: Cell::new(true),
             #[cfg(target_os = "macos")]
-            rounded_corner: Cell::new(true),
+            rounded_corner: Cell::new(CardCorners::default()),
         }))
     }
 
@@ -1899,25 +1899,37 @@ fn native_window(window: &Window) -> Option<objc2::rc::Retained<objc2_app_kit::N
     view.window()
 }
 
-#[cfg(target_os = "macos")]
-thread_local! {
-    /// Whether the card rounds its bottom-left corner: beside a sidebar it
-    /// does; full width (tabs on top) the window's corner does.
-    static CARD_CORNER: Cell<bool> = const { Cell::new(true) };
+/// Which of the card's bottom corners it rounds itself; the top ones it
+/// always does. Flush against the window's edge, the window's corner does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct CardCorners {
+    pub bottom_left: bool,
+    pub bottom_right: bool,
 }
 
-/// Sets whether pages' cards round their bottom-left corner (see
-/// `CARD_CORNER`); each page reclips on its next placement.
-pub fn set_card_corner(rounded: bool) {
+impl Default for CardCorners {
+    fn default() -> Self {
+        Self { bottom_left: true, bottom_right: false }
+    }
+}
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    static CARD_CORNER: Cell<CardCorners> = Cell::new(CardCorners::default());
+}
+
+/// Sets which bottom corners pages' cards round; each page reclips on its
+/// next placement.
+pub fn set_card_corners(corners: CardCorners) {
     #[cfg(target_os = "macos")]
-    CARD_CORNER.set(rounded);
+    CARD_CORNER.set(corners);
     #[cfg(not(target_os = "macos"))]
-    let _ = rounded;
+    let _ = corners;
 }
 
 /// Clips the page's host. In the browser window it's the card: rounded at
-/// the top and bottom-left (unless it runs full width), with the window's
-/// corner rounding the bottom-right. In an app window the window's own
+/// the top, and at the bottom where it stands clear of the window's edge
+/// (see `CardCorners`). In an app window the window's own
 /// corners do it all.
 #[cfg(target_os = "macos")]
 fn round_host(host: &objc2_app_kit::NSView, card: bool) {
@@ -1929,12 +1941,16 @@ fn round_host(host: &objc2_app_kit::NSView, card: bool) {
     };
     // MinY is the bottom in an unflipped layer.
     const BOTTOM_LEFT: usize = 1; // kCALayerMinXMinYCorner
+    const BOTTOM_RIGHT: usize = 2; // kCALayerMaxXMinYCorner
     const TOP_LEFT: usize = 4; // kCALayerMinXMaxYCorner
     const TOP_RIGHT: usize = 8; // kCALayerMaxXMaxYCorner
     let (radius, corners) = if card {
         (
             f64::from(crate::ui::CARD_RADIUS - 1.),
-            TOP_LEFT | TOP_RIGHT | if CARD_CORNER.get() { BOTTOM_LEFT } else { 0 },
+            TOP_LEFT
+                | TOP_RIGHT
+                | if CARD_CORNER.get().bottom_left { BOTTOM_LEFT } else { 0 }
+                | if CARD_CORNER.get().bottom_right { BOTTOM_RIGHT } else { 0 },
         )
     } else {
         (0., 0)

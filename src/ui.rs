@@ -89,6 +89,20 @@ thread_local! {
 pub(crate) fn card_top() -> f32 {
     CARD_TOP.with(|top| top.get())
 }
+
+/// The margin around the card in the sidebar layout: the same on top, right
+/// and bottom, so the page floats on the window like the sidebar's rows do.
+pub(crate) const CARD_MARGIN: f32 = 8.;
+
+thread_local! {
+    /// The card's right and bottom margin as last drawn.
+    static CARD_INSET: std::cell::Cell<f32> = const { std::cell::Cell::new(0.) };
+}
+
+/// The card's right and bottom margin now.
+pub(crate) fn card_inset() -> f32 {
+    CARD_INSET.with(|inset| inset.get())
+}
 /// Matches the native page host's corner radius in engine.rs.
 /// The page card sits below the toolbar and runs flush to the window's right
 /// and bottom edges. Its top corners and its sidebar-facing bottom corner are
@@ -1336,7 +1350,20 @@ impl Render for Browser {
             Theme::global_mut(cx).caret = caret;
         }
         let full_width = self.arrangement() == Arrangement::Top;
-        engine::set_card_corner(!full_width);
+        // Clear of the window's right and bottom edges in the sidebar layout.
+        let inset = motion::transition(
+            format!("card-inset-{}", self.layout_epoch),
+            if self.arrangement() == Arrangement::Sidebar { CARD_MARGIN } else { 0. },
+            self.chrome_motion(NORMAL),
+            window,
+            cx,
+        );
+        CARD_INSET.with(|now| now.set(inset));
+        let floating = inset > 0.5;
+        engine::set_card_corners(engine::CardCorners {
+            bottom_left: !full_width,
+            bottom_right: floating,
+        });
         div()
             .key_context("Browser")
             .track_focus(&self.focus)
@@ -1480,6 +1507,8 @@ impl Render for Browser {
                     .h_full()
                     .flex()
                     .flex_col()
+                    .pr(px(inset))
+                    .pb(px(inset))
                     .child(self.top_chrome(p, window, cx))
                     .children(self.download_shelf(window, cx))
                     .child(
@@ -1493,6 +1522,7 @@ impl Render for Browser {
                             .rounded_tr(px(CARD_RADIUS))
                             // Full width, the window's corner rounds it.
                             .when(!full_width, |card| card.rounded_bl(px(CARD_RADIUS)).border_l_1())
+                            .when(floating, |card| card.rounded_br(px(CARD_RADIUS)).border_r_1().border_b_1())
                             .bg(rgb(p.card))
                             .border_t_1()
                             .border_color(panel_edge(self.dark))
@@ -1633,10 +1663,9 @@ impl Browser {
     /// Its height moves with the layout toggle; whatever doesn't fit is
     /// clipped from the top, so rows slide in and out from above.
     fn top_chrome(&self, p: Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        const MARGIN: f32 = 8.;
         let arrangement = self.arrangement();
         let target = match arrangement {
-            Arrangement::Sidebar => MARGIN,
+            Arrangement::Sidebar => CARD_MARGIN,
             Arrangement::Classic => CONTROL_ZONE,
             Arrangement::Top => 2. * CONTROL_ZONE,
         };
@@ -1657,10 +1686,10 @@ impl Browser {
             .flex_col()
             .justify_end()
             .on_mouse_down(MouseButton::Left, move_window);
-        if height < MARGIN + 0.5 {
+        if height < CARD_MARGIN + 0.5 {
             return area.into_any_element();
         }
-        let shown = ((height - MARGIN) / (2. * CONTROL_ZONE - MARGIN)).clamp(0., 1.);
+        let shown = ((height - CARD_MARGIN) / (2. * CONTROL_ZONE - CARD_MARGIN)).clamp(0., 1.);
         if arrangement == Arrangement::Classic {
             return area.child(self.control_zone(p, window, cx)).into_any_element();
         }
@@ -2334,8 +2363,10 @@ impl Browser {
             .rounded_tl(radius)
             .rounded_tr(radius)
             .rounded_bl(radius)
+            .when(card_inset() > 0.5, |d| d.rounded_br(radius))
             .children(image.map(|image| {
                 let picture = img(image).rounded_tl(radius).rounded_tr(radius).rounded_bl(radius);
+                let picture = if card_inset() > 0.5 { picture.rounded_br(radius) } else { picture };
                 // At the page's own size, from the top left, so it doesn't
                 // stretch while the card changes size during a layout move.
                 match self.picture_size {
@@ -2350,6 +2381,7 @@ impl Browser {
                     .rounded_tl(radius)
                     .rounded_tr(radius)
                     .rounded_bl(radius)
+                    .when(card_inset() > 0.5, |d| d.rounded_br(radius))
                     .bg(black(veil * reveal)),
             )
             .on_mouse_down(

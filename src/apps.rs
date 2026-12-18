@@ -24,11 +24,12 @@ const GLIDE: f64 = 0.32;
 fn card_frame(window: &Window) -> [f32; 4] {
     let main = window.bounds();
     let top = ui::card_top() - STRIP;
+    let inset = ui::card_inset();
     [
         f32::from(main.origin.x) + ui::sidebar_width(),
         f32::from(main.origin.y) + top,
-        f32::from(main.size.width) - ui::sidebar_width(),
-        f32::from(main.size.height) - top,
+        f32::from(main.size.width) - ui::sidebar_width() - inset,
+        f32::from(main.size.height) - top - inset,
     ]
 }
 
