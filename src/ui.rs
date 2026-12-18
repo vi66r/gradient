@@ -19,6 +19,9 @@ pub(crate) struct Palette {
     field: u32,
     line: u32,
     ink: u32,
+    /// Unselected tabs' titles: a step under ink, so the list reads without
+    /// competing with the selection.
+    title: u32,
     muted: u32,
     hover: u32,
     selected: u32,
@@ -32,9 +35,10 @@ const LIGHT: Palette = Palette {
     field: 0xf5f6f8,
     line: 0xd6dae1,
     ink: 0x1d232c,
-    muted: 0x6b7280,
+    title: 0x3a404b,
+    muted: 0x565c6a,
     hover: 0xdcdfe5,
-    selected: 0xfbfbfc,
+    selected: 0xffffff,
     accent: 0x3f63e0,
     on_accent: 0xffffff,
 };
@@ -46,9 +50,10 @@ const DARK: Palette = Palette {
     field: 0x25272c,
     line: 0x2e3137,
     ink: 0xe6e8ec,
-    muted: 0x8b919c,
-    hover: 0x222429,
-    selected: 0x2b2e34,
+    title: 0xc3c7cf,
+    muted: 0x9aa0aa,
+    hover: 0x26282d,
+    selected: 0x34373e,
     accent: 0x7e98ff,
     on_accent: 0x0d1322,
 };
@@ -126,9 +131,6 @@ impl Browser {
 
     fn full_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = palette(self.dark);
-        let access = self.agent_access(&self.tabs[self.active]);
-        let grant = access.is_some();
-        let agent_ink = agent_color(p, self.dark, access.as_ref().is_some_and(|a| a.trusted()));
         let lab = self.tool == Some(Tool::Lab);
         div()
             .flex()
@@ -172,7 +174,7 @@ impl Browser {
                         div()
                             .id("new-tab")
                             .role(Role::Button)
-                            .aria_label("Open New Tab")
+                            .aria_label("New Tab")
                             .h(px(32.))
                             .px_2()
                             .flex()
@@ -184,7 +186,12 @@ impl Browser {
                             .text_color(rgb(p.muted))
                             .hover(|s| s.bg(rgb(p.hover)).text_color(rgb(p.ink)))
                             .child(Icon::new(IconName::Plus).size_4())
-                            .child("Open New Tab")
+                            .child(div().flex_1().child("New Tab"))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .child(if cfg!(target_os = "macos") { "⌘T" } else { "Ctrl+T" }),
+                            )
                             .on_click(cx.listener(|this, _, w, cx| {
                                 this.new_tab(START.into(), false, w, cx)
                             })),
@@ -212,7 +219,8 @@ impl Browser {
             .child(self.space_switcher(p, cx))
             // The footer: downloads, when there are any, then the tools.
             // Tools: Request Lab as a labeled row (discoverable, shows when
-            // it's open), and agent sharing as a state toggle beside it.
+            // it's open), then History and Settings. Agent sharing is the
+            // page's, so it lives in the toolbar.
             .child(
                 div()
                     .flex_shrink_0()
@@ -259,27 +267,7 @@ impl Browser {
                                     .on_click(cx.listener(|this, _, w, cx| this.show_tool(Tool::Lab, w, cx))),
                             )
                             .child(self.tool_button(Tool::History, p, cx))
-                            .child(self.tool_button(Tool::Settings, p, cx))
-                            .child(
-                                icon_button(
-                                    "agent-access",
-                                    match &access {
-                                        Some(access) if access.trusted() => {
-                                            "Agents have full access to this site. Click to stop trusting it."
-                                        }
-                                        Some(_) => "Agents can see this tab. Click to stop sharing.",
-                                        None => "Share this tab with agents",
-                                    },
-                                    IconName::Bot,
-                                    p,
-                                )
-                                .size(px(32.))
-                                .rounded(px(R_CONTROL))
-                                .when(grant, |d| {
-                                    d.bg(rgba((agent_ink << 8) | 0x24)).text_color(rgb(agent_ink))
-                                })
-                                .on_click(cx.listener(|this, _, w, cx| this.toggle_agent(w, cx))),
-                            ),
+                            .child(self.tool_button(Tool::Settings, p, cx)),
                     ),
             )
             .into_any_element()
@@ -507,6 +495,23 @@ impl Browser {
                     .size_3()
                     .text_color(rgb(color))
                     .into_any_element()
+            } else if dot_only {
+                // An inactive Space too crowded for its name shows its
+                // initial in its color, so Spaces tell apart without a hover.
+                let initial = monogram(&space.name);
+                div()
+                    .size(px(22.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgba((color << 8) | if self.dark { 0x2e } else { 0x1f }))
+                    .text_color(rgb(color))
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(initial)
+                    .into_any_element()
             } else {
                 div()
                     .size(px(8.))
@@ -685,9 +690,10 @@ impl Browser {
     ) -> impl IntoElement + use<> {
         let tab = &self.tabs[index];
         let selected = index == self.active && self.tool.is_none();
+        let resting = tab.page.is_none() && tab.saved.url != START;
         let background = motion::transition(
             format!("tab-bg-{}", tab.id),
-            hsla(if selected { p.selected } else { p.chrome }),
+            hsla(p.selected).opacity(if selected { 1. } else { 0. }),
             Transition::new(NORMAL),
             window,
             cx,
@@ -788,6 +794,7 @@ impl Browser {
                 )
         });
         let header = div()
+            .relative()
             .h(px(34.))
             .flex_shrink_0()
             .pl_2()
@@ -802,7 +809,14 @@ impl Browser {
                     .min_w_0()
                     .truncate()
                     .text_size(px(13.))
-                    .text_color(rgb(if selected { p.ink } else { p.muted }))
+                    .text_color(rgb(if selected {
+                        p.ink
+                    } else if resting {
+                        p.muted
+                    } else {
+                        p.title
+                    }))
+                    .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
                     .child(title.clone()),
             )
             // Shared with agents: says so in the tab itself; a click stops it.
@@ -840,54 +854,41 @@ impl Browser {
                         })),
                 )
             })
-            // Pops the page out into its own window; ✕'s neighbor, shown
-            // as ✕ is.
-            .when(!tab.private && tab.saved.url != START, |header| {
-                header.child(
-                    div()
-                        .id(("pop-out-tab", tab.id))
-                        .role(Role::Button)
-                        .aria_label(format!("Open {title} in an app window"))
-                        .size(px(22.))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(R_CONTROL - 4.))
-                        .text_color(rgb(p.muted))
-                        .when(!selected, |d| {
-                            d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.))
-                        })
-                        .hover(|s| s.bg(rgb(p.hover)).text_color(rgb(p.ink)))
-                        .tooltip(placed(|| Tooltip::new("Open in App Window")))
-                        .child(Icon::default().path(crate::assets::POP_OUT).size_3())
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            cx.stop_propagation();
-                            this.pop_out(index, w, cx);
-                        })),
-                )
-            })
+            // Pop-out and ✕ float over the row's end under the pointer, on
+            // a patch of the row's own color, so at rest the title has the
+            // whole width.
             .child(
                 div()
-                    .id(("close-tab", tab.id))
-                    .role(Role::Button)
-                    .aria_label(format!("Close {title}"))
-                    .size(px(22.))
-                    .flex_shrink_0()
+                    .absolute()
+                    .top(px(6.))
+                    .right(px(4.))
+                    .pl_1()
                     .flex()
                     .items_center()
-                    .justify_center()
                     .rounded(px(R_CONTROL - 4.))
-                    .text_color(rgb(p.muted))
-                    .when(!selected, |d| {
-                        d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.))
+                    .bg(rgb(if selected { p.selected } else { p.hover }))
+                    .opacity(0.)
+                    .group_hover(group.clone(), |s| s.opacity(1.))
+                    .when(!tab.private && tab.saved.url != START, |controls| {
+                        controls.child(
+                            row_control(("pop-out-tab", tab.id), format!("Open {title} in an app window"), self.dark, p)
+                                .tooltip(placed(|| Tooltip::new("Open in App Window")))
+                                .child(Icon::default().path(crate::assets::POP_OUT).size_3())
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    cx.stop_propagation();
+                                    this.pop_out(index, w, cx);
+                                })),
+                        )
                     })
-                    .hover(|s| s.bg(rgb(p.hover)).text_color(rgb(p.ink)))
-                    .child(Icon::new(IconName::X).size_3())
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        cx.stop_propagation();
-                        this.close(index, w, cx);
-                    })),
+                    .child(
+                        row_control(("close-tab", tab.id), format!("Close {title}"), self.dark, p)
+                            .tooltip(placed(|| Tooltip::new("Close Tab")))
+                            .child(Icon::new(IconName::X).size_3())
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                cx.stop_propagation();
+                                this.close(index, w, cx);
+                            })),
+                    ),
             );
         let row = div()
             .id(("tab", tab.id))
@@ -901,7 +902,7 @@ impl Browser {
             .rounded(px(R_CONTROL))
             .cursor_pointer()
             .bg(background)
-            .when(selected, |d| d.shadow_xs())
+            .when(selected, |d| d.shadow(selection_shadow(self.dark)))
             .when(!selected, |d| d.hover(|s| s.bg(rgb(p.hover))))
             .child(header)
             .children(strip)
@@ -1510,6 +1511,63 @@ impl Render for Browser {
 /// The page sits on a raised panel above the chrome: a tight contact shadow,
 /// a soft mid shadow and a wide ambient one, like a macOS window. Dark mode
 /// needs much denser shadows to read against near-black chrome.
+/// A small button inside a tab row (pop-out, close).
+fn row_control(id: (&'static str, u64), label: String, dark: bool, p: Palette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .size(px(22.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(R_CONTROL - 4.))
+        .text_color(rgb(p.muted))
+        .hover(move |s| {
+            s.bg(if dark { white(0.08) } else { black(0.06) })
+                .text_color(rgb(p.ink))
+        })
+}
+
+/// A Space's mark when there's no room for its name: its initial, or its
+/// number when the name ends in one ("Space 3" is 3, not another S).
+fn monogram(name: &str) -> String {
+    let last = name.split_whitespace().last().unwrap_or("");
+    if name.split_whitespace().count() > 1 && last.len() <= 2 && last.chars().all(|c| c.is_ascii_digit()) {
+        return last.to_string();
+    }
+    name.chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_uppercase().collect())
+        .unwrap_or_default()
+}
+
+/// The selected tab's lift: a hairline inside its edge and a short drop.
+fn selection_shadow(dark: bool) -> Vec<BoxShadow> {
+    let (edge, drop, blur) = if dark {
+        (white(0.07), black(0.4), 2.)
+    } else {
+        (black(0.07), black(0.12), 3.)
+    };
+    vec![
+        BoxShadow {
+            color: edge,
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(0.),
+            spread_radius: px(1.),
+            inset: true,
+        },
+        BoxShadow {
+            color: drop,
+            offset: point(px(0.), px(1.)),
+            blur_radius: px(blur),
+            spread_radius: px(0.),
+            inset: false,
+        },
+    ]
+}
+
 fn panel_shadow(dark: bool) -> Vec<BoxShadow> {
     let layer = |color: u32, y: f32, blur: f32, spread: f32| BoxShadow {
         color: rgba(color).into(),
@@ -1562,6 +1620,8 @@ impl Browser {
         let live = tab.page.is_some() && self.tool.is_none();
         let addressed = tab.saved.url != START;
         let copied = self.copy_feedback == Some(CopyTarget::Address);
+        let (can_back, can_forward) = tab.page.as_ref().map_or((false, false), |page| page.can_go());
+        let stoppable = live && tab.loading;
         div()
             .id("control-zone")
             .h(px(CONTROL_ZONE))
@@ -1586,18 +1646,33 @@ impl Browser {
                 )
             })
             .child(
-                toolbar_button("back", "Back", IconName::ChevronLeft, wash)
-                    .on_click(cx.listener(|this, _, _, _| this.history(false))),
+                toolbar_command("back", "Back", IconName::ChevronLeft, wash, Box::new(Back), can_back)
+                    .when(can_back, |b| b.on_click(cx.listener(|this, _, _, _| this.history(false)))),
             )
             .child(
-                toolbar_button("forward", "Forward", IconName::ChevronRight, wash)
-                    .on_click(cx.listener(|this, _, _, _| this.history(true))),
+                toolbar_command(
+                    "forward",
+                    "Forward",
+                    IconName::ChevronRight,
+                    wash,
+                    Box::new(Forward),
+                    can_forward,
+                )
+                .when(can_forward, |b| b.on_click(cx.listener(|this, _, _, _| this.history(true)))),
             )
-            .child(
-                toolbar_button("reload", "Reload", IconName::RotateCw, wash)
-                    .on_click(cx.listener(|this, _, w, cx| this.reload(w, cx))),
-            )
+            .child(if stoppable {
+                toolbar_button("stop", "Stop", IconName::X, wash).on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(page) = &this.tabs[this.active].page {
+                        page.stop();
+                    }
+                    cx.notify();
+                }))
+            } else {
+                toolbar_command("reload", "Reload", IconName::RotateCw, wash, Box::new(Reload), true)
+                    .on_click(cx.listener(|this, _, w, cx| this.reload(w, cx)))
+            })
             .child(self.address(Glass { over_dark }, window, cx))
+            .child(div().flex_1().h_full())
             .when(live && !zoom::is_actual_size(tab.zoom), |strip| {
                 strip.child(
                     div()
@@ -1630,9 +1705,12 @@ impl Browser {
                 )
             })
             .children(self.find_bar(Glass { over_dark }, wash, window, cx))
+            .when(addressed && self.tool.is_none(), |strip| {
+                strip.child(self.share_button(p, wash, cx))
+            })
             .when(addressed, |strip| {
                 strip.child(
-                    toolbar_button(
+                    toolbar_command(
                         "copy-url",
                         if copied {
                             "Address copied"
@@ -1645,6 +1723,8 @@ impl Browser {
                             IconName::Copy
                         },
                         wash,
+                        Box::new(CopyUrl),
+                        true,
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.copy_url(cx)))
                     .with_animation(
@@ -1656,7 +1736,7 @@ impl Browser {
             })
             .when(live, |strip| {
                 strip.child(
-                    toolbar_button("inspector", "Inspect page", IconName::Code, wash).on_click(
+                    toolbar_command("inspector", "Inspect page", IconName::Code, wash, Box::new(Inspect), true).on_click(
                         cx.listener(|this, _, _, _| {
                             if let Some(page) = &this.tabs[this.active].page {
                                 page.raw.open_devtools();
@@ -1677,26 +1757,54 @@ impl Browser {
                     ),
                 )
             })
-            .when(tab.loading && self.tool.is_none(), |strip| {
-                strip.child(
-                    div()
-                        .absolute()
-                        .bottom_0()
-                        .left_0()
-                        .h(px(2.))
-                        .w(relative(0.3))
-                        .rounded_full()
-                        .bg(rgb(p.accent))
-                        .with_animation(
-                            "loading",
-                            Animation::new(Duration::from_millis(1100))
-                                .repeat()
-                                .with_easing(ease_in_out),
-                            |bar, delta| bar.left(relative(delta * 1.3 - 0.3)),
-                        ),
-                )
-            })
             .on_mouse_down(MouseButton::Left, move_window)
+    }
+
+    /// Sharing the tab with agents, beside the page it shares: a labeled
+    /// button, and a chip in the agents' color while it's on.
+    fn share_button(&self, p: Palette, wash: u32, cx: &mut Context<Self>) -> Stateful<Div> {
+        let access = self.agent_access(&self.tabs[self.active]);
+        let trusted = access.as_ref().is_some_and(|a| a.trusted());
+        let (label, tip) = match &access {
+            Some(_) if trusted => (
+                "Trusted",
+                "Agents have full access to this site. Click to stop trusting it.",
+            ),
+            Some(_) => ("Shared", "Agents can see this tab. Click to stop sharing."),
+            None => ("Share", "Share this tab with agents"),
+        };
+        let ink = agent_color(p, self.dark, trusted);
+        div()
+            .id("agent-access")
+            .role(Role::Button)
+            .aria_label(tip)
+            .aria_selected(access.is_some())
+            .h(px(28.))
+            .pl(px(8.))
+            .pr(px(10.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .rounded(px(R_BUTTON))
+            .cursor_pointer()
+            .text_size(px(12.))
+            .font_weight(FontWeight::MEDIUM)
+            .map(|chip| {
+                if access.is_some() {
+                    chip.bg(rgba((ink << 8) | 0x24))
+                        .text_color(rgb(ink))
+                        .hover(move |s| s.bg(rgba((ink << 8) | 0x38)))
+                } else {
+                    chip.opacity(0.72).hover(move |s| s.bg(rgba(wash)).opacity(1.))
+                }
+            })
+            .active(|s| s.opacity(0.55))
+            .tooltip(placed(move || Tooltip::new(tip).action(&ToggleAgent, None)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, w, cx| this.toggle_agent(w, cx)))
+            .child(Icon::new(IconName::Bot).size(px(15.)))
+            .child(label)
     }
 
     /// Extensions' toolbar buttons: their own icons at full color, a
@@ -1909,16 +2017,20 @@ impl Browser {
         let presence = if editing { lift } else { 1. - lift };
         let field = div()
             .id("address")
-            .flex_1()
-            .min_w_0()
+            // Its own width, giving way first when the toolbar runs short;
+            // the spacer after it takes what's left over.
+            .w(px(640.))
+            .flex_shrink(1.)
+            .min_w(px(120.))
             .h(px(30.))
-            .mx_1()
+            .ml(px(6.))
+            .mr_1()
             .flex()
             .items_center()
             .rounded_full()
-            .bg(glass.fill(lift))
+            .bg(glass.field_fill(lift))
             .border_1()
-            .border_color(glass.edge(lift))
+            .border_color(glass.field_edge(lift))
             .shadow(glass.shadow(lift));
         let content = div()
             .size_full()
@@ -1990,8 +2102,39 @@ impl Browser {
                 false,
             )
         };
+        let loading = tab.loading && self.tool.is_none();
+        let accent = palette(self.dark).accent;
         field
             .cursor_text()
+            .relative()
+            // Progress runs along the field's lower edge, inside its curve.
+            .when(loading, |field| {
+                field.child(
+                    div()
+                        .absolute()
+                        .bottom(px(-1.))
+                        .left(px(14.))
+                        .right(px(14.))
+                        .h(px(2.))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .h_full()
+                                .w(relative(0.3))
+                                .rounded_full()
+                                .bg(rgb(accent))
+                                .with_animation(
+                                    "loading",
+                                    Animation::new(Duration::from_millis(1100))
+                                        .repeat()
+                                        .with_easing(ease_in_out),
+                                    |bar, delta| bar.left(relative(delta * 1.3 - 0.3)),
+                                ),
+                        ),
+                )
+            })
             .child(
                 content
                     .px_3()
@@ -2264,6 +2407,22 @@ impl Glass {
         white(lift * if self.over_dark { 0.12 } else { 0.72 })
     }
 
+    /// The address field's fill: faint at rest, so it reads as a field,
+    /// rising to the full glass while editing.
+    fn field_fill(self, lift: f32) -> Hsla {
+        let rest = if self.over_dark { 0.06 } else { 0.55 };
+        let full = if self.over_dark { 0.12 } else { 0.72 };
+        white(rest + (full - rest) * lift)
+    }
+
+    fn field_edge(self, lift: f32) -> Hsla {
+        if self.over_dark {
+            white(0.04 + 0.10 * lift)
+        } else {
+            black(0.06 + 0.02 * lift)
+        }
+    }
+
     fn edge(self, lift: f32) -> Hsla {
         if self.over_dark {
             white(0.14 * lift)
@@ -2339,6 +2498,43 @@ fn move_window(event: &MouseDownEvent, window: &mut Window, _: &mut App) {
 /// wash on hover, and never starts a window drag.
 fn toolbar_button(id: &'static str, title: &str, icon: IconName, wash: u32) -> Stateful<Div> {
     toolbar_control(id, title, icon, wash, 28.)
+}
+
+/// A toolbar button whose tooltip names its shortcut, faded and inert when
+/// there's nothing for it to do (Back on a tab's first page).
+fn toolbar_command(
+    id: &'static str,
+    title: &str,
+    icon: IconName,
+    wash: u32,
+    action: Box<dyn Action>,
+    enabled: bool,
+) -> Stateful<Div> {
+    let tip: SharedString = title.to_string().into();
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(title.to_string())
+        .size(px(28.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(R_BUTTON))
+        .map(|button| {
+            if enabled {
+                button
+                    .cursor_pointer()
+                    .opacity(0.72)
+                    .hover(move |s| s.bg(rgba(wash)).opacity(1.))
+                    .active(|s| s.opacity(0.55))
+            } else {
+                button.opacity(0.28)
+            }
+        })
+        .tooltip(placed(move || Tooltip::new(tip.clone()).action(action.as_ref(), None)))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(Icon::new(icon).size_4())
 }
 
 /// `toolbar_button` at another size; smaller ones nest inside pills.
@@ -2965,7 +3161,7 @@ impl Browser {
             .map(|(image, _)| image.clone());
         let resting = tab.page.is_none() && tab.saved.url != START;
         if tab.loading {
-            Icon::new(IconName::LoaderCircle)
+            return Icon::new(IconName::LoaderCircle)
                 .size_4()
                 .text_color(rgb(p.muted))
                 .with_animation(
@@ -2973,20 +3169,20 @@ impl Browser {
                     Animation::new(Duration::from_millis(900)).repeat(),
                     |icon, delta| icon.transform(Transformation::rotate(percentage(delta))),
                 )
-                .into_any_element()
-        } else if let Some(image) = site_icon {
+                .into_any_element();
+        }
+        // A suspended tab keeps its site's icon, faded, so it's still
+        // recognizable; a small moon says it's asleep.
+        let icon = if let Some(image) = site_icon {
             img(image)
                 .size(px(16.))
                 .flex_shrink_0()
                 .rounded(px(4.))
-                // Resting tabs keep their identity but read as asleep.
-                .when(resting, |icon| icon.opacity(0.5))
+                .when(resting, |icon| icon.opacity(0.55).grayscale(true))
                 .into_any_element()
         } else {
             Icon::new(if tab.private {
                 IconName::Lock
-            } else if resting {
-                IconName::Moon
             } else if model::is_file_url(&tab.saved.url) {
                 IconName::FileText
             } else {
@@ -2994,8 +3190,35 @@ impl Browser {
             })
             .size_4()
             .text_color(rgb(if selected { p.ink } else { p.muted }))
+            .when(resting, |icon| icon.opacity(0.7))
             .into_any_element()
+        };
+        if !resting {
+            return icon;
         }
+        div()
+            .relative()
+            .size(px(16.))
+            .flex_shrink_0()
+            .child(icon)
+            .child(
+                div()
+                    .absolute()
+                    .right(px(-4.))
+                    .bottom(px(-4.))
+                    .size(px(12.))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgb(if selected { p.selected } else { p.chrome }))
+                    .child(
+                        Icon::new(IconName::Moon)
+                            .size(px(9.))
+                            .text_color(rgb(p.ink)),
+                    ),
+            )
+            .into_any_element()
     }
 
     /// Lets a tab's cell (a row, or a square in the compact sidebar) be
@@ -3140,6 +3363,15 @@ mod tests {
     use gpui::base::motion::Interpolate;
 
     // `crate::*` brings in GPUI's own `test` macro; use the standard one.
+    #[core::prelude::v1::test]
+    fn spaces_mark_with_an_initial_or_their_number() {
+        assert_eq!(monogram("Personal"), "P");
+        assert_eq!(monogram("work stuff"), "W");
+        assert_eq!(monogram("Space 3"), "3");
+        assert_eq!(monogram("  ✈ trips"), "T");
+        assert_eq!(monogram("2024"), "2");
+    }
+
     #[core::prelude::v1::test]
     fn find_counts_read_naturally() {
         let label = |count, index| find_label(engine::Matches { count, index });

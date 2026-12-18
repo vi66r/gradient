@@ -784,6 +784,35 @@ impl Page {
         }
     }
 
+    /// Whether Back and Forward have a page to go to, for the toolbar.
+    pub fn can_go(&self) -> (bool, bool) {
+        #[cfg(target_os = "macos")]
+        {
+            use wry::WebViewExtMacOS;
+            let view = self.raw.webview();
+            #[allow(unused_unsafe)]
+            unsafe {
+                (view.canGoBack(), view.canGoForward())
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            (true, true)
+        }
+    }
+
+    /// Stops the page loading, as Reload's place does while it loads.
+    pub fn stop(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            use wry::WebViewExtMacOS;
+            #[allow(unused_unsafe)]
+            unsafe {
+                self.raw.webview().stopLoading()
+            };
+        }
+    }
+
     pub fn navigation_pending(&self) -> bool {
         #[cfg(target_os = "macos")]
         {
