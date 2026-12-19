@@ -74,9 +74,11 @@ impl Browser {
     }
 
     /// Whether the page should stand behind its picture: under the
-    /// suggestions, under the widened address, or while the chrome moves.
+    /// suggestions, or while the chrome moves. In the sidebar layout the
+    /// suggestions stay inside the sidebar and leave the page alone.
     pub(crate) fn covering(&self) -> bool {
-        self.suggest.open || self.address_wide || self.moving.is_some()
+        self.moving.is_some()
+            || (self.suggest.open && self.arrangement() != Arrangement::Sidebar)
     }
 
     /// Puts this Space's tabs on top, or back in the sidebar.

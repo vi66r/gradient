@@ -5,9 +5,10 @@
 //! only, never from the Private Space), this Space's open tabs, and its
 //! history by frecency with host-prefix matches first.
 //!
-//! WebKit draws above GPUI, so while the list is open the page is shown as
-//! a still picture (`Cover`) and its native view hidden: nothing reflows
-//! and nothing visibly changes beneath the list.
+//! WebKit draws above GPUI, so while the list is open over the page, the
+//! page is shown as a still picture (`Cover`) and its native view hidden:
+//! nothing reflows and nothing visibly changes beneath the list. In the
+//! sidebar layout the list stays inside the sidebar instead.
 use crate::Browser;
 use crate::history::{self, Entry};
 use crate::model::{self, SearchEngine};
@@ -16,6 +17,9 @@ use std::sync::Arc;
 
 pub(crate) const MAX_ROWS: usize = 8;
 const MAX_TABS: usize = 3;
+/// Frames the page and its picture overlap for: enough for what GPUI drew to
+/// be on the screen before AppKit changes what's above it, and back.
+const OVERLAP: u8 = 3;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Action {
@@ -450,6 +454,15 @@ pub(crate) enum Cover {
     None,
     /// A picture of this tab's page was asked for.
     Waiting(u64),
+    /// The picture is drawn beneath the live page, which covers it, until it
+    /// has reached the screen: on the way in the page hides then, on the way
+    /// out (`leaving`) the picture goes. Trading them in one frame shows
+    /// the empty card between them.
+    Under {
+        id: u64,
+        image: Option<Arc<RenderImage>>,
+        leaving: bool,
+    },
     /// This tab's page is hidden behind its picture (or behind nothing, if
     /// WebKit couldn't take one).
     Ready(u64, Option<Arc<RenderImage>>),
@@ -473,7 +486,7 @@ pub(crate) struct Suggestions {
 impl Suggestions {
     /// Open, and nothing native left to draw over it.
     pub(crate) fn shown(&self) -> bool {
-        self.open && !matches!(self.cover, Cover::Waiting(_))
+        self.open && !matches!(self.cover, Cover::Waiting(_) | Cover::Under { .. })
     }
 }
 
@@ -567,10 +580,10 @@ impl Browser {
         self.suggest.selected = 0;
         self.load_row_icons();
         self.suggest.open = !self.suggest.rows.is_empty();
-        if self.suggest.open {
-            self.cover_page();
-        } else {
+        if !self.suggest.open {
             self.close_suggestions();
+        } else if self.covering() {
+            self.cover_page();
         }
         cx.notify();
     }
@@ -674,7 +687,8 @@ impl Browser {
             return;
         };
         match self.suggest.cover {
-            Cover::Waiting(id) | Cover::Ready(id, _) if id == tab.id => {}
+            Cover::Waiting(id) | Cover::Ready(id, _) | Cover::Under { id, leaving: false, .. }
+                if id == tab.id => {}
             _ => {
                 self.suggest.cover = Cover::Waiting(tab.id);
                 self.picture_size = Some(page.bounds().size);
@@ -683,8 +697,15 @@ impl Browser {
         }
     }
 
-    /// WebKit's picture of the page arrived: it takes the page's place.
-    pub(crate) fn page_snapshot(&mut self, id: u64, image: Option<Arc<RenderImage>>) {
+    /// WebKit's picture of the page arrived: it's drawn beneath the page,
+    /// then takes its place.
+    pub(crate) fn page_snapshot(
+        &mut self,
+        id: u64,
+        image: Option<Arc<RenderImage>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !matches!(self.suggest.cover, Cover::Waiting(waiting) if waiting == id) {
             return;
         }
@@ -692,10 +713,46 @@ impl Browser {
             self.suggest.cover = Cover::None;
             return;
         }
-        if let Some(page) = &self.tabs[self.active].page {
-            page.hide();
+        self.suggest.cover = Cover::Under { id, image, leaving: false };
+        self.trade_places(id, OVERLAP, window, cx);
+        cx.notify();
+    }
+
+    /// The list has gone or the move is over: the live page comes back over
+    /// its picture, which goes once the page is on the screen.
+    pub(crate) fn uncover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match std::mem::take(&mut self.suggest.cover) {
+            Cover::Ready(id, image) => {
+                self.suggest.cover = Cover::Under { id, image, leaving: true };
+                self.trade_places(id, OVERLAP, window, cx);
+            }
+            // Closed while the picture was still beneath the page.
+            Cover::Under { id, image, leaving: true } => {
+                self.suggest.cover = Cover::Under { id, image, leaving: true };
+            }
+            _ => {}
         }
-        self.suggest.cover = Cover::Ready(id, image);
+    }
+
+    /// Ends the overlap after `frames` more frames.
+    fn trade_places(&mut self, id: u64, frames: u8, window: &mut Window, cx: &mut Context<Self>) {
+        cx.on_next_frame(window, move |this, window, cx| {
+            if !matches!(this.suggest.cover, Cover::Under { id: now, .. } if now == id) {
+                return;
+            }
+            if frames > 1 {
+                return this.trade_places(id, frames - 1, window, cx);
+            }
+            if let Cover::Under { image, leaving: false, .. } = std::mem::take(&mut this.suggest.cover)
+            {
+                if let Some(page) = &this.tabs[this.active].page {
+                    page.hide();
+                }
+                this.suggest.cover = Cover::Ready(id, image);
+                this.picture_ready(cx);
+            }
+            cx.notify();
+        });
     }
 
     /// Closes the list; it fades out over the picture, then the page returns

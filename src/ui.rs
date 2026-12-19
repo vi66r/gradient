@@ -123,7 +123,6 @@ const MEDIA_STRIP: f32 = 30.;
 const FIND_BAR: f32 = 264.;
 /// The address field's width while typing in the sidebar layout, where it
 /// widens over the page.
-const WIDE_ADDRESS: f32 = 520.;
 /// The suggestions list's radius: the pill's curve, a step tighter.
 const R_LIST: f32 = 14.;
 const FAST: Duration = Duration::from_millis(140);
@@ -1334,7 +1333,7 @@ impl Render for Browser {
         );
         // Once the list has faded out, the live page takes its picture's place.
         if !self.covering() && reveal < 0.01 {
-            self.suggest.cover = suggest::Cover::None;
+            self.uncover(window, cx);
         }
         let tool_view = self.tool.map(|tool| -> (AnyElement, SharedString) {
             match tool {
@@ -1346,15 +1345,18 @@ impl Render for Browser {
         let tab = &self.tabs[self.active];
         let covered = match &self.suggest.cover {
             suggest::Cover::Ready(id, image) if *id == tab.id && self.tool.is_none() => {
-                Some(image.clone())
+                Some((image.clone(), false))
+            }
+            suggest::Cover::Under { id, image, .. } if *id == tab.id && self.tool.is_none() => {
+                Some((image.clone(), true))
             }
             _ => None,
         };
         let (content, key): (AnyElement, SharedString) = if let Some(view) = tool_view {
             view
-        } else if let Some(image) = covered {
+        } else if let Some((image, under)) = covered {
             let settling = matches!(self.moving, Some(crate::layout::Move::Settling));
-            let page = tab.page.clone().filter(|_| settling);
+            let page = tab.page.clone().filter(|_| settling || under);
             (
                 div()
                     .size_full()
@@ -1362,7 +1364,13 @@ impl Render for Browser {
                     .child(self.page_picture(image, reveal, cx))
                     .children(page.map(|page| {
                         canvas(
-                            move |bounds, window, _| page.place_hidden(bounds, window.scale_factor()),
+                            move |bounds, window, _| {
+                                if under {
+                                    page.place(bounds, window.scale_factor())
+                                } else {
+                                    page.place_hidden(bounds, window.scale_factor())
+                                }
+                            },
                             |_, _, _, _| {},
                         )
                         .absolute()
@@ -2158,44 +2166,20 @@ impl Browser {
             window,
             cx,
         );
-        // In the sidebar it widens over the page, so it waits for the page's
-        // picture: the live page would draw over it.
-        let waiting = matches!(self.suggest.cover, suggest::Cover::Waiting(_));
-        let widen = motion::transition(
-            "address-widen",
-            if sidebar && editing && !waiting { 1. } else { 0. },
-            Transition::new(NORMAL).ease(ease_out_quint()),
-            window,
-            cx,
-        );
-        let over = sidebar && (editing || widen > 0.001);
-        let slot_width = f32::from(self.address_slot.get().size.width);
-        // Whichever content is showing fades up from partway as the pill
-        // moves, so the swap reads as one change rather than a cut.
-        let presence = if editing { lift } else { 1. - lift };
         let field = div()
             .id("address")
             .flex()
             .items_center()
             .border_1()
             .map(|field| {
-                if over {
-                    // Over the page's picture: solid, lifted like the list.
-                    let (background, _, _) = self.toolbar_look(palette(self.dark));
-                    field
-                        .w(px(slot_width + (WIDE_ADDRESS - slot_width).max(0.) * widen))
-                        .h(px(34.))
-                        .rounded(px(R_CONTROL))
-                        .bg(glass.field_solid(background, widen))
-                        .border_color(glass.field_edge(widen))
-                        .shadow(glass.drop_shadow(widen))
-                } else if sidebar {
+                if sidebar {
                     field
                         .w_full()
+                        .flex_shrink_0()
                         .h(px(34.))
                         .rounded(px(R_CONTROL))
-                        .bg(glass.field_fill(0.))
-                        .border_color(glass.field_edge(0.))
+                        .bg(glass.field_fill(lift))
+                        .border_color(glass.field_edge(lift))
                 } else {
                     // Its own width, giving way first when the toolbar runs
                     // short; the spacer after it takes what's left over.
@@ -2212,39 +2196,11 @@ impl Browser {
                         .shadow(glass.shadow(lift))
                 }
             });
-        // In the sidebar the field sits in a slot of its own, so it can
-        // leave for above the page, widened, and come back to it.
-        let slot = self.address_slot.clone();
-        let place = move |field: Stateful<Div>| -> AnyElement {
-            if !sidebar {
-                return field.into_any_element();
-            }
-            let origin = slot.get().origin;
-            div()
-                .relative()
-                .w_full()
-                .h(px(34.))
-                .flex_shrink_0()
-                .child(
-                    canvas(move |area, _, _| slot.set(area), |_, _, _, _| {})
-                        .absolute()
-                        .size_full(),
-                )
-                .child(if over {
-                    deferred(anchored().position(origin).child(field))
-                        .with_priority(1)
-                        .into_any_element()
-                } else {
-                    field.into_any_element()
-                })
-                .into_any_element()
-        };
         let content = div()
             .size_full()
             .min_w_0()
             .flex()
-            .items_center()
-            .opacity(0.3 + 0.7 * presence);
+            .items_center();
         if editing {
             let bounds = self.address_bounds.clone();
             return field
@@ -2285,7 +2241,7 @@ impl Browser {
                             .prefix(Icon::new(IconName::Search).size_3p5().opacity(0.6)),
                     ),
                 )
-                .map(place);
+                .into_any_element();
         }
         let url = &tab.saved.url;
         let (icon, text, placeholder) = if url == START {
@@ -2411,7 +2367,7 @@ impl Browser {
                     this.focus_address(w, cx);
                 }
             }))
-            .map(place)
+            .into_any_element()
     }
 }
 
@@ -2479,6 +2435,14 @@ impl Browser {
         reveal: f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        // Over the tab rows a fade shows two texts at once, so in the sidebar
+        // it comes and goes like a menu.
+        let narrow = self.arrangement() == Arrangement::Sidebar;
+        let reveal = match narrow {
+            true if self.suggest.shown() => 1.,
+            true => 0.,
+            false => reveal,
+        };
         if reveal < 0.01 || self.suggest.rows.is_empty() {
             return None;
         }
@@ -2496,7 +2460,7 @@ impl Browser {
             .rows
             .iter()
             .enumerate()
-            .map(|(index, row)| self.suggestion_row(index, row, &terms, wash, hover, cx));
+            .map(|(index, row)| self.suggestion_row(index, row, &terms, narrow, wash, hover, cx));
         let list = div()
             .id("suggestions")
             .occlude()
@@ -2523,6 +2487,7 @@ impl Browser {
         index: usize,
         row: &suggest::Row,
         terms: &[String],
+        narrow: bool,
         wash: Hsla,
         hover: Hsla,
         cx: &mut Context<Self>,
@@ -2557,10 +2522,13 @@ impl Browser {
         // the typed text itself.
         let matched = matches!(row.look, Look::Page | Look::Tab);
         let text = |text: &str| emphasized(text, if matched { terms } else { &[] });
+        let to_tab = row.look == Look::Tab;
+        let two_lines = narrow && (to_tab || !row.detail.is_empty());
         div()
             .id(("suggestion", index))
-            .h(px(34.))
-            .px_2p5()
+            .h(px(if two_lines { 44. } else { 34. }))
+            .when(narrow, |row| row.px_2())
+            .when(!narrow, |row| row.px_2p5())
             .flex()
             .items_center()
             .gap_2p5()
@@ -2569,7 +2537,31 @@ impl Browser {
             .when(selected, |row| row.bg(wash))
             .when(!selected, |row| row.hover(move |style| style.bg(hover)))
             .child(icon)
-            .child(
+            .when(narrow, |line| {
+                line.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(div().truncate().line_height(px(17.)).child(text(&row.title)))
+                        .when(two_lines, |lines| {
+                            lines.child(
+                                div()
+                                    .truncate()
+                                    .line_height(px(15.))
+                                    .text_size(px(11.5))
+                                    .opacity(0.55)
+                                    .child(if to_tab {
+                                        "Switch to Tab".into_any_element()
+                                    } else {
+                                        text(&row.detail).into_any_element()
+                                    }),
+                            )
+                        }),
+                )
+            })
+            .when(!narrow, |line| line.child(
                 div()
                     .flex_1()
                     .min_w_0()
@@ -2594,8 +2586,8 @@ impl Browser {
                                 .child(text(&row.detail)),
                         )
                     }),
-            )
-            .when(row.look == Look::Tab, |line| {
+            ))
+            .when(to_tab && !narrow, |line| {
                 line.child(
                     div()
                         .flex_shrink_0()
@@ -2672,12 +2664,6 @@ impl Glass {
         } else {
             black(0.08 * lift)
         }
-    }
-
-    /// The field's fill made opaque over `under`, while it's over the page.
-    fn field_solid(self, under: u32, lift: f32) -> Hsla {
-        let alpha = self.field_fill(lift).a;
-        motion::Interpolate::interpolate(&Rgb::from(under), &Rgb::from(0xffffff), alpha).into()
     }
 
     /// The glass as one opaque color over `under`, for surfaces that leave

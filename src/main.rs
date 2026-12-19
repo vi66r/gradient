@@ -248,9 +248,6 @@ struct Browser {
     moving: Option<layout::Move>,
     /// Counts moves, so one turned round midway isn't ended by the first.
     move_epoch: u64,
-    /// The address is being edited in the sidebar layout, widened over the
-    /// page (which stands behind its picture meanwhile).
-    address_wide: bool,
     /// Which side the incoming Space's tabs slide in from: -1, 0 or 1.
     space_slide: f32,
     /// The Spaces row, so a switch can bring the current Space into view.
@@ -295,8 +292,6 @@ struct Browser {
     remote: suggest::Remote,
     /// Where the address pill was last laid out, for the list beneath it.
     address_bounds: Rc<std::cell::Cell<Bounds<Pixels>>>,
-    /// Where the sidebar's address field sits; the widened field starts there.
-    address_slot: Rc<std::cell::Cell<Bounds<Pixels>>>,
     /// The page's size when its picture was taken: the picture keeps it
     /// while the card changes size around it.
     picture_size: Option<Size<Pixels>>,
@@ -415,26 +410,9 @@ impl Browser {
                 }
                 this.suggest.typed.clear();
                 this.suggest.completion.clear();
-                // In the sidebar the field widens over the page, which
-                // waits behind its picture until editing ends.
-                if this.arrangement() == layout::Arrangement::Sidebar {
-                    this.address_wide = true;
-                    this.cover_page();
-                }
             }
             if matches!(event, InputEvent::Blur) {
                 this.close_suggestions();
-                // The picture stays until the field has narrowed again.
-                cx.spawn_in(window, async move |this, cx| {
-                    cx.background_executor().timer(ui::NORMAL).await;
-                    let _ = this.update_in(cx, |this, window, cx| {
-                        if !this.address_focused(window, cx) {
-                            this.address_wide = false;
-                            cx.notify();
-                        }
-                    });
-                })
-                .detach();
             }
             if matches!(event, InputEvent::Focus | InputEvent::Blur) {
                 cx.notify();
@@ -502,7 +480,6 @@ impl Browser {
             layout_epoch: 0,
             moving: None,
             move_epoch: 0,
-            address_wide: false,
             space_slide: 0.,
             space_scroll: ScrollHandle::new(),
             tab_scroll: Default::default(),
@@ -529,7 +506,6 @@ impl Browser {
             suggest: Default::default(),
             remote: Default::default(),
             address_bounds: Default::default(),
-            address_slot: Default::default(),
             picture_size: None,
             focus: cx.focus_handle(),
             events,
@@ -1495,6 +1471,7 @@ impl Browser {
 
     /// Abandons an address edit and hands focus back to the page.
     fn release_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_suggestions();
         self.sync_address(window, cx);
         window.focus(&self.focus, cx);
         if self.tool.is_none()
@@ -1978,8 +1955,7 @@ impl Browser {
                 }
             }
             engine::Event::Snapshot { id, image } => {
-                self.page_snapshot(id, image);
-                self.picture_ready(cx);
+                self.page_snapshot(id, image, window, cx);
             }
             engine::Event::MediaChanged(id) => self.media_changed(id, cx),
             engine::Event::PageTint(id, tint, definite) => self.settle_tint(id, tint, definite, cx),
