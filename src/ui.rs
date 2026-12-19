@@ -103,11 +103,12 @@ thread_local! {
 pub(crate) fn card_inset() -> f32 {
     CARD_INSET.with(|inset| inset.get())
 }
-/// Matches the native page host's corner radius in engine.rs.
-/// The page card sits below the toolbar and runs flush to the window's right
-/// and bottom edges. Its top corners and its sidebar-facing bottom corner are
-/// rounded; the window's own corner rounds the last one.
-pub(crate) const CARD_RADIUS: f32 = 20.;
+
+/// The page card's corner radius: the window's less the margin between them,
+/// so the two curves share a center. The native page host uses it too.
+pub(crate) fn card_radius() -> f32 {
+    (engine::window_radius() - CARD_MARGIN).max(R_CONTROL)
+}
 /// The titlebar row: the traffic lights over the sidebar, the toolbar over
 /// the page card. Window chrome, in the palette's colors whatever the page.
 pub(crate) const CONTROL_ZONE: f32 = 44.;
@@ -1518,11 +1519,11 @@ impl Render for Browser {
                             .flex()
                             .flex_col()
                             .overflow_hidden()
-                            .rounded_tl(px(CARD_RADIUS))
-                            .rounded_tr(px(CARD_RADIUS))
+                            .rounded_tl(px(card_radius()))
+                            .rounded_tr(px(card_radius()))
                             // Full width, the window's corner rounds it.
-                            .when(!full_width, |card| card.rounded_bl(px(CARD_RADIUS)).border_l_1())
-                            .when(floating, |card| card.rounded_br(px(CARD_RADIUS)).border_r_1().border_b_1())
+                            .when(!full_width, |card| card.rounded_bl(px(card_radius())).border_l_1())
+                            .when(floating, |card| card.rounded_br(px(card_radius())).border_r_1().border_b_1())
                             .bg(rgb(p.card))
                             .border_t_1()
                             .border_color(panel_edge(self.dark))
@@ -2349,7 +2350,7 @@ impl Browser {
         reveal: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let radius = px(CARD_RADIUS - 1.);
+        let radius = px(card_radius() - 1.);
         let veil = if self.dark { 0.14 } else { 0.035 };
         // Where the picture doesn't reach (the card grew during a layout
         // move), the page's own color carries on.

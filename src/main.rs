@@ -217,6 +217,12 @@ enum CopyTarget {
     Curl,
 }
 
+/// Where the traffic lights sit: level with the titlebar row's controls.
+const TRAFFIC_LIGHTS: Point<Pixels> = Point {
+    x: px(16.),
+    y: px(16.),
+};
+
 struct Browser {
     // Native views must drop before the shared Linux WebContext.
     /// The tabs of the Space on screen; see `spaces.rs`.
@@ -553,6 +559,12 @@ impl Browser {
         this.start_extensions(cx);
         #[cfg(target_os = "macos")]
         engine::install_backdrop(window);
+        #[cfg(target_os = "macos")]
+        {
+            engine::round_window(window);
+            // The toolbar moved them; put them back in the titlebar row.
+            window.set_traffic_light_position(TRAFFIC_LIGHTS);
+        }
         this.follow_appearance(window, cx);
         // For screenshots of debug builds only: open a tool at launch.
         // App windows open once the browser window exists.
@@ -2759,7 +2771,7 @@ fn main() -> anyhow::Result<()> {
                 titlebar: Some(TitlebarOptions {
                     title: Some("Gradient".into()),
                     appears_transparent: true,
-                    traffic_light_position: Some(point(px(16.), px(16.))),
+                    traffic_light_position: Some(TRAFFIC_LIGHTS),
                 }),
                 // The shell draws its own titlebar: the toolbar and the
                 // sidebar's top row move the window themselves, so controls

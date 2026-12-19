@@ -1376,7 +1376,7 @@ impl Page {
                 Some(&host.0),
             );
         }
-        glow.place(host.0.frame(), f64::from(crate::ui::CARD_RADIUS));
+        glow.place(host.0.frame(), f64::from(crate::ui::card_radius()));
         if glow.isHidden() != host.0.isHidden() {
             glow.setHidden(host.0.isHidden());
         }
@@ -1868,6 +1868,69 @@ pub fn install_backdrop(window: &Window) {
     }
 }
 
+/// The browser window's corner radius, which AppKit picks and doesn't
+/// expose: from macOS 26 a window with a unified toolbar gets 26pt corners
+/// (16pt with none, see `round_window`); before that every window had 10pt.
+pub fn window_radius() -> f32 {
+    #[cfg(target_os = "macos")]
+    {
+        thread_local! {
+            static RADIUS: f32 = {
+                let version = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
+                if version.majorVersion >= 26 { 26. } else { 10. }
+            };
+        }
+        RADIUS.with(|radius| *radius)
+    }
+    #[cfg(not(target_os = "macos"))]
+    10.
+}
+
+/// Gives the window the rounder corners of one with a unified toolbar, by
+/// giving it an empty one. The shell draws over it and clicks fall through
+/// to the shell. Full screen would show it as a band, so it's off there.
+#[cfg(target_os = "macos")]
+pub fn round_window(window: &Window) {
+    use objc2::MainThreadOnly;
+    use objc2_app_kit::{
+        NSTitlebarSeparatorStyle, NSToolbar, NSWindow, NSWindowToolbarStyle,
+        NSWindowWillEnterFullScreenNotification, NSWindowWillExitFullScreenNotification,
+    };
+    use objc2_foundation::{NSNotification, NSNotificationCenter, ns_string};
+    let Some(native) = native_window(window) else {
+        return;
+    };
+    let mtm = objc2::MainThreadMarker::new().expect("Windows are created on the UI thread");
+    let toolbar = NSToolbar::initWithIdentifier(NSToolbar::alloc(mtm), ns_string!("shell"));
+    toolbar.setAllowsUserCustomization(false);
+    native.setToolbarStyle(NSWindowToolbarStyle::Unified);
+    native.setTitlebarSeparatorStyle(NSTitlebarSeparatorStyle::None);
+    native.setToolbar(Some(&toolbar));
+    let observe = |name, toolbar: Option<objc2::rc::Retained<NSToolbar>>| {
+        let window = objc2::rc::Weak::<NSWindow>::from_retained(&native);
+        let block = block2::RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| {
+            if let Some(window) = window.load() {
+                window.setToolbar(toolbar.as_deref());
+            }
+        });
+        // SAFETY: AppKit posts these on the main thread, about this window;
+        // the center keeps the block for the app's life, as the window lives.
+        unsafe {
+            NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+                Some(name),
+                Some(&native),
+                None,
+                &block,
+            );
+        }
+    };
+    // SAFETY: AppKit's own constant names.
+    unsafe {
+        observe(NSWindowWillEnterFullScreenNotification, None);
+        observe(NSWindowWillExitFullScreenNotification, Some(toolbar));
+    }
+}
+
 /// Pins the native window's appearance (frost, WebKit's color scheme) for
 /// visual checks, or follows the system with `None`.
 #[cfg(target_os = "macos")]
@@ -1946,7 +2009,7 @@ fn round_host(host: &objc2_app_kit::NSView, card: bool) {
     const TOP_RIGHT: usize = 8; // kCALayerMaxXMaxYCorner
     let (radius, corners) = if card {
         (
-            f64::from(crate::ui::CARD_RADIUS - 1.),
+            f64::from(crate::ui::card_radius() - 1.),
             TOP_LEFT
                 | TOP_RIGHT
                 | if CARD_CORNER.get().bottom_left { BOTTOM_LEFT } else { 0 }
