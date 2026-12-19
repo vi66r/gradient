@@ -127,7 +127,7 @@ const WIDE_ADDRESS: f32 = 520.;
 /// The suggestions list's radius: the pill's curve, a step tighter.
 const R_LIST: f32 = 14.;
 const FAST: Duration = Duration::from_millis(140);
-const NORMAL: Duration = Duration::from_millis(200);
+pub(crate) const NORMAL: Duration = Duration::from_millis(200);
 
 mod layouts;
 
@@ -138,10 +138,11 @@ fn hsla(color: u32) -> Hsla {
 impl Browser {
     /// How chrome follows a change: the layout toggle's move, else `base`.
     fn chrome_motion(&self, base: Duration) -> Transition {
-        if self.moving.is_some() {
-            Transition::new(crate::layout::MOVE).ease(ease_out_quint())
-        } else {
-            Transition::new(base)
+        match self.moving {
+            Some(crate::layout::Move::Running(change)) => {
+                Transition::new(change.duration()).ease(ease_out_quint())
+            }
+            _ => Transition::new(base),
         }
     }
 
@@ -162,16 +163,57 @@ impl Browser {
         if width < 0.5 {
             return div().into_any_element();
         }
-        div()
+        let column = div()
+            .relative()
             .w(px(width))
             .h_full()
             .flex_shrink_0()
-            .overflow_hidden()
-            .opacity((width / full).clamp(0., 1.))
-            .child(if compact {
-                self.compact_sidebar(window, cx)
-            } else {
-                self.full_sidebar(window, cx)
+            .overflow_hidden();
+        let collapsing = matches!(
+            self.moving,
+            Some(crate::layout::Move::Running(crate::layout::Change::Compact(_)))
+        );
+        if !collapsing {
+            // At rest, or on its way to and from tabs on top, when it fades
+            // as it narrows.
+            return column
+                .opacity((width / full).clamp(0., 1.))
+                .child(if compact {
+                    self.compact_sidebar(window, cx)
+                } else {
+                    self.full_sidebar(window, cx)
+                })
+                .into_any_element();
+        }
+        // Between its two widths the rows and the icons cross-fade in place:
+        // the icons are gone by a third of the way to the rows.
+        let open = ((width - COMPACT) / (SIDEBAR - COMPACT)).clamp(0., 1.);
+        let rows = ((open - 0.2) / 0.8).clamp(0., 1.);
+        let icons = (1. - open / 0.35).clamp(0., 1.);
+        column
+            .when(rows > 0.001, |column| {
+                column.child(
+                    div()
+                        .id("sidebar-rows")
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .h_full()
+                        .opacity(rows)
+                        .child(self.full_sidebar(window, cx)),
+                )
+            })
+            .when(icons > 0.001, |column| {
+                column.child(
+                    div()
+                        .id("sidebar-icons")
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .h_full()
+                        .opacity(icons)
+                        .child(self.compact_sidebar(window, cx)),
+                )
             })
             .into_any_element()
     }
@@ -194,6 +236,7 @@ impl Browser {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.tab_scroll[0])
                     .px_2()
                     .flex()
                     .flex_col()
@@ -204,6 +247,7 @@ impl Browser {
                             .role(Role::Button)
                             .aria_label("New Tab")
                             .h(px(32.))
+                            .flex_shrink_0()
                             .px_2()
                             .flex()
                             .items_center()
@@ -292,7 +336,7 @@ impl Browser {
                                     })
                                     .child(Icon::new(IconName::Terminal).size_4())
                                     .child("Request Lab")
-                                    .on_click(cx.listener(|this, _, w, cx| this.show_tool(Tool::Lab, w, cx))),
+                                    .on_click(cx.listener(|this, _, w, cx| this.toggle_tool(Tool::Lab, w, cx))),
                             )
                             .child(self.tool_button(Tool::History, p, cx))
                             .child(self.tool_button(Tool::Settings, p, cx)),
@@ -315,7 +359,7 @@ impl Browser {
             .when(open, |d| {
                 d.bg(rgb(p.selected)).text_color(rgb(p.ink)).shadow_xs()
             })
-            .on_click(cx.listener(move |this, _, w, cx| this.show_tool(tool, w, cx)))
+            .on_click(cx.listener(move |this, _, w, cx| this.toggle_tool(tool, w, cx)))
     }
 
     /// A download, shaped like the Request Lab row beneath it: the file's name
@@ -949,11 +993,21 @@ impl Browser {
                     this.tab_menu(id, event.position, window, cx);
                 }),
             )
-            // New tabs ease in once; restored tabs settle with them at launch.
+            // New tabs ease in once. Rows drawn anew (a Space switch, the
+            // sidebar expanding) move with their list, not on their own.
             .with_animation(
                 ("tab-enter", tab.id),
                 Animation::new(NORMAL).with_easing(ease_out_quint()),
-                |row, delta| row.opacity(delta).ml(px(6. * (1. - delta))),
+                {
+                    let new = tab.born.is_some_and(|born| born.elapsed() < NORMAL);
+                    move |row, delta| {
+                        if new {
+                            row.opacity(delta).ml(px(6. * (1. - delta)))
+                        } else {
+                            row
+                        }
+                    }
+                },
             )
     }
 
@@ -994,7 +1048,7 @@ impl Browser {
                     .child(if private {
                         "Its history and website data aren’t saved."
                     } else {
-                        "Search or enter an address above."
+                        "Search or enter an address."
                     }),
             )
             .child(
@@ -1270,6 +1324,7 @@ impl Render for Browser {
                 page.set_agent_trust(trusted);
             }
         }
+        self.follow_active_tab(window, cx);
         let reveal = motion::transition(
             "suggestions",
             if self.suggest.shown() { 1. } else { 0. },
@@ -1429,6 +1484,8 @@ impl Render for Browser {
                         cx.notify();
                     } else if this.address_focused(w, cx) {
                         this.release_address(w, cx);
+                    } else if this.tool.is_some() {
+                        this.activate(this.active, w, cx);
                     } else {
                         cx.propagate();
                     }
@@ -1483,7 +1540,7 @@ impl Render for Browser {
             }))
             .on_action(cx.listener(|this, _: &ClearHistory, w, cx| this.clear_history(w, cx)))
             .on_action(cx.listener(|this, _: &PopOut, w, cx| this.pop_out(this.active, w, cx)))
-            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, w, cx| this.toggle_sidebar(w, cx)))
             .on_action(cx.listener(|this, _: &ToggleLayout, w, cx| this.toggle_layout(w, cx)))
             .on_action(cx.listener(|_, _: &menu_bar::About, _, _| crate::engine::show_about()))
             .on_action(cx.listener(|_, _: &menu_bar::Hide, _, cx| cx.hide()))
@@ -1690,12 +1747,13 @@ impl Browser {
         if height < CARD_MARGIN + 0.5 {
             return area.into_any_element();
         }
-        let shown = ((height - CARD_MARGIN) / (2. * CONTROL_ZONE - CARD_MARGIN)).clamp(0., 1.);
-        if arrangement == Arrangement::Classic {
-            return area.child(self.control_zone(p, window, cx)).into_any_element();
-        }
+        // The toolbar is whole once there's room for it; the strip above it
+        // is clipped until then, so it isn't built for the compact sidebar.
+        let shown = ((height - CARD_MARGIN) / (CONTROL_ZONE - CARD_MARGIN)).clamp(0., 1.);
         area.opacity(shown)
-            .child(self.tab_strip(window, cx))
+            .when(height > CONTROL_ZONE + 0.5, |area| {
+                area.child(self.tab_strip(window, cx))
+            })
             .child(self.control_zone(p, window, cx))
             .into_any_element()
     }
@@ -1743,7 +1801,7 @@ impl Browser {
                         IconName::PanelLeftOpen,
                         wash,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
+                    .on_click(cx.listener(|this, _, w, cx| this.toggle_sidebar(w, cx))),
                 )
             })
             .children(self.nav_buttons(wash, cx))
@@ -2100,6 +2158,18 @@ impl Browser {
             window,
             cx,
         );
+        // In the sidebar it widens over the page, so it waits for the page's
+        // picture: the live page would draw over it.
+        let waiting = matches!(self.suggest.cover, suggest::Cover::Waiting(_));
+        let widen = motion::transition(
+            "address-widen",
+            if sidebar && editing && !waiting { 1. } else { 0. },
+            Transition::new(NORMAL).ease(ease_out_quint()),
+            window,
+            cx,
+        );
+        let over = sidebar && (editing || widen > 0.001);
+        let slot_width = f32::from(self.address_slot.get().size.width);
         // Whichever content is showing fades up from partway as the pill
         // moves, so the swap reads as one change rather than a cut.
         let presence = if editing { lift } else { 1. - lift };
@@ -2109,16 +2179,16 @@ impl Browser {
             .items_center()
             .border_1()
             .map(|field| {
-                if sidebar && editing {
+                if over {
                     // Over the page's picture: solid, lifted like the list.
                     let (background, _, _) = self.toolbar_look(palette(self.dark));
                     field
-                        .w(px(WIDE_ADDRESS))
+                        .w(px(slot_width + (WIDE_ADDRESS - slot_width).max(0.) * widen))
                         .h(px(34.))
                         .rounded(px(R_CONTROL))
-                        .bg(glass.solid(background))
-                        .border_color(glass.edge(1.))
-                        .shadow(glass.drop_shadow(1.))
+                        .bg(glass.field_solid(background, widen))
+                        .border_color(glass.field_edge(widen))
+                        .shadow(glass.drop_shadow(widen))
                 } else if sidebar {
                     field
                         .w_full()
@@ -2142,13 +2212,32 @@ impl Browser {
                         .shadow(glass.shadow(lift))
                 }
             });
-        // In the sidebar, where the field sits, so the widened one can
-        // start there.
+        // In the sidebar the field sits in a slot of its own, so it can
+        // leave for above the page, widened, and come back to it.
         let slot = self.address_slot.clone();
-        let mark_slot = move || {
-            canvas(move |area, _, _| slot.set(area), |_, _, _, _| {})
-                .absolute()
-                .size_full()
+        let place = move |field: Stateful<Div>| -> AnyElement {
+            if !sidebar {
+                return field.into_any_element();
+            }
+            let origin = slot.get().origin;
+            div()
+                .relative()
+                .w_full()
+                .h(px(34.))
+                .flex_shrink_0()
+                .child(
+                    canvas(move |area, _, _| slot.set(area), |_, _, _, _| {})
+                        .absolute()
+                        .size_full(),
+                )
+                .child(if over {
+                    deferred(anchored().position(origin).child(field))
+                        .with_priority(1)
+                        .into_any_element()
+                } else {
+                    field.into_any_element()
+                })
+                .into_any_element()
         };
         let content = div()
             .size_full()
@@ -2196,20 +2285,7 @@ impl Browser {
                             .prefix(Icon::new(IconName::Search).size_3p5().opacity(0.6)),
                     ),
                 )
-                .map(|field| {
-                    if !sidebar {
-                        return field.into_any_element();
-                    }
-                    let origin = self.address_slot.get().origin;
-                    div()
-                        .relative()
-                        .w_full()
-                        .h(px(34.))
-                        .flex_shrink_0()
-                        .child(mark_slot())
-                        .child(deferred(anchored().position(origin).child(field)).with_priority(1))
-                        .into_any_element()
-                });
+                .map(place);
         }
         let url = &tab.saved.url;
         let (icon, text, placeholder) = if url == START {
@@ -2239,7 +2315,6 @@ impl Browser {
         field
             .cursor_text()
             .relative()
-            .when(sidebar, |field| field.child(mark_slot()))
             // Progress runs along the field's lower edge, inside its curve.
             .when(loading, |field| {
                 field.child(
@@ -2336,7 +2411,7 @@ impl Browser {
                     this.focus_address(w, cx);
                 }
             }))
-            .into_any_element()
+            .map(place)
     }
 }
 
@@ -2597,6 +2672,12 @@ impl Glass {
         } else {
             black(0.08 * lift)
         }
+    }
+
+    /// The field's fill made opaque over `under`, while it's over the page.
+    fn field_solid(self, under: u32, lift: f32) -> Hsla {
+        let alpha = self.field_fill(lift).a;
+        motion::Interpolate::interpolate(&Rgb::from(under), &Rgb::from(0xffffff), alpha).into()
     }
 
     /// The glass as one opaque color over `under`, for surfaces that leave
@@ -3032,14 +3113,6 @@ fn tab_title(tab: &Tab) -> SharedString {
 }
 
 impl Browser {
-    pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.settings.compact_sidebar = !self.settings.compact_sidebar;
-        if let Err(error) = self.settings.save(self.store.dir()) {
-            self.notice = Some(format!("Setting not saved: {error}"));
-        }
-        cx.notify();
-    }
-
     /// The compact sidebar: each tab a square with its icon, a corner badge
     /// to mute one that plays, and one to close on hover; then the Spaces as
     /// dots and the footer's tools, stacked.
@@ -3135,6 +3208,7 @@ impl Browser {
                     .min_h_0()
                     .w_full()
                     .overflow_y_scroll()
+                    .track_scroll(&self.tab_scroll[1])
                     .flex()
                     .flex_col()
                     .items_center()
@@ -3189,7 +3263,7 @@ impl Browser {
                                 square_button("downloads", "Downloads", IconName::Download, p)
                                     .text_color(rgb(p.accent))
                                     .on_click(
-                                        cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)),
+                                        cx.listener(|this, _, w, cx| this.toggle_sidebar(w, cx)),
                                     ),
                             )
                         },
@@ -3198,19 +3272,19 @@ impl Browser {
                         square_button("request-lab", "Request lab", IconName::Terminal, p)
                             .aria_selected(lab)
                             .on_click(
-                                cx.listener(|this, _, w, cx| this.show_tool(Tool::Lab, w, cx)),
+                                cx.listener(|this, _, w, cx| this.toggle_tool(Tool::Lab, w, cx)),
                             ),
                         lab,
                     ))
                     .child(lit(
                         square_button("show-history", "History", IconName::Clock, p).on_click(
-                            cx.listener(|this, _, w, cx| this.show_tool(Tool::History, w, cx)),
+                            cx.listener(|this, _, w, cx| this.toggle_tool(Tool::History, w, cx)),
                         ),
                         self.tool == Some(Tool::History),
                     ))
                     .child(lit(
                         square_button("show-settings", "Settings", IconName::Settings, p).on_click(
-                            cx.listener(|this, _, w, cx| this.show_tool(Tool::Settings, w, cx)),
+                            cx.listener(|this, _, w, cx| this.toggle_tool(Tool::Settings, w, cx)),
                         ),
                         self.tool == Some(Tool::Settings),
                     ))
@@ -3243,8 +3317,8 @@ impl Browser {
         let id = tab.id;
         let selected = index == self.active && self.tool.is_none();
         let background = motion::transition(
-            format!("tab-bg-{id}"),
-            hsla(if selected { p.selected } else { p.chrome }),
+            format!("square-bg-{id}"),
+            hsla(p.selected).opacity(if selected { 1. } else { 0. }),
             Transition::new(NORMAL),
             window,
             cx,

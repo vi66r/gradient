@@ -89,7 +89,7 @@ impl Browser {
                     Some(Box::new(ToggleSidebar)),
                     true,
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
+                .on_click(cx.listener(|this, _, w, cx| this.toggle_sidebar(w, cx))),
             )
             .child(self.layout_toggle(wash, cx))
             .child(div().w(px(4.)))
@@ -196,15 +196,30 @@ impl Browser {
             .child(self.space_chip(p, cx))
             .child(
                 div()
-                    .id("strip-tabs")
                     .flex_1()
                     .min_w_0()
                     .h_full()
                     .flex()
                     .items_center()
                     .gap_1()
-                    .overflow_x_scroll()
-                    .children((0..self.tabs.len()).map(|index| self.strip_tab(index, p, window, cx)))
+                    // The tabs take no more than they can use, so New Tab
+                    // follows the last one; past that they scroll beside it.
+                    .child(
+                        div()
+                            .id("strip-tabs")
+                            .flex_1()
+                            .min_w_0()
+                            .max_w(px(self.tabs.len() as f32 * (STRIP_TAB_MAX + 4.) - 4.))
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .overflow_x_scroll()
+                            .track_scroll(&self.tab_scroll[2])
+                            .children(
+                                (0..self.tabs.len()).map(|index| self.strip_tab(index, p, window, cx)),
+                            ),
+                    )
                     .child(
                         toolbar_command("new-tab", "New Tab", IconName::Plus, wash, Some(Box::new(NewTab)), true)
                             .on_click(cx.listener(|this, _, w, cx| this.new_tab(START.into(), false, w, cx))),
@@ -213,17 +228,17 @@ impl Browser {
             .child(
                 toolbar_command("request-lab", "Request Lab", IconName::Terminal, wash, Some(Box::new(RequestLab)), true)
                     .when(lab, |b| b.bg(rgba(wash)).opacity(1.))
-                    .on_click(cx.listener(|this, _, w, cx| this.show_tool(Tool::Lab, w, cx))),
+                    .on_click(cx.listener(|this, _, w, cx| this.toggle_tool(Tool::Lab, w, cx))),
             )
             .child(
                 toolbar_command("show-history", "History", IconName::Clock, wash, Some(Box::new(ShowHistory)), true)
                     .when(self.tool == Some(Tool::History), |b| b.bg(rgba(wash)).opacity(1.))
-                    .on_click(cx.listener(|this, _, w, cx| this.show_tool(Tool::History, w, cx))),
+                    .on_click(cx.listener(|this, _, w, cx| this.toggle_tool(Tool::History, w, cx))),
             )
             .child(
                 toolbar_command("show-settings", "Settings", IconName::Settings, wash, Some(Box::new(ShowSettings)), true)
                     .when(self.tool == Some(Tool::Settings), |b| b.bg(rgba(wash)).opacity(1.))
-                    .on_click(cx.listener(|this, _, w, cx| this.show_tool(Tool::Settings, w, cx))),
+                    .on_click(cx.listener(|this, _, w, cx| this.toggle_tool(Tool::Settings, w, cx))),
             )
             .child(div().w(px(4.)))
             .child(self.layout_toggle(wash, cx))

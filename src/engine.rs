@@ -1447,10 +1447,12 @@ impl Page {
 
     /// Moves the page to `bounds` and shows it.
     pub fn place(self: &Rc<Self>, bounds: Bounds<Pixels>, scale: f32) {
-        self.position(bounds, scale);
+        // Visible first: `position` unhides the host to match, and there may
+        // be no other frame to do it in.
         if !self.visible.replace(true) {
             let _ = self.raw.set_visible(true);
         }
+        self.position(bounds, scale);
     }
 
     /// Moves the page without showing it, so it lays out at its new size

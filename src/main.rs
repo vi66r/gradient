@@ -112,6 +112,9 @@ struct Tab {
     /// `window.open`. Its next tabs go below this one, and it comes back to
     /// the front when this one closes.
     opener: Option<u64>,
+    /// When it was opened, for its entrance. `None` for tabs restored or
+    /// brought back: those are simply there.
+    born: Option<std::time::Instant>,
     /// Devices the user declined for the current document. Its later
     /// requests are denied quietly; the next document may ask again.
     declined: Vec<permissions::Kind>,
@@ -149,6 +152,7 @@ impl Tab {
             agent_navigated: None,
             zoom: 1.,
             opener: None,
+            born: None,
             declined: Vec::new(),
             committed: None,
             fade_pending: false,
@@ -242,6 +246,8 @@ struct Browser {
     layout_epoch: u64,
     /// A layout toggle in progress.
     moving: Option<layout::Move>,
+    /// Counts moves, so one turned round midway isn't ended by the first.
+    move_epoch: u64,
     /// The address is being edited in the sidebar layout, widened over the
     /// page (which stands behind its picture meanwhile).
     address_wide: bool,
@@ -249,6 +255,11 @@ struct Browser {
     space_slide: f32,
     /// The Spaces row, so a switch can bring the current Space into view.
     space_scroll: ScrollHandle,
+    /// The tab lists (rows, icons, strip), so the active tab stays in view.
+    tab_scroll: [ScrollHandle; 3],
+    /// The tab they last scrolled to, where the tabs were, and whether that
+    /// list had been drawn.
+    shown_tab: Option<(u64, layout::Arrangement, bool)>,
     /// A sideways swipe over the tabs in progress: how far it has gone, or
     /// `None` once it switched (one Space per swipe) or between swipes.
     swipe: Option<f32>,
@@ -412,8 +423,18 @@ impl Browser {
                 }
             }
             if matches!(event, InputEvent::Blur) {
-                this.address_wide = false;
                 this.close_suggestions();
+                // The picture stays until the field has narrowed again.
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor().timer(ui::NORMAL).await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        if !this.address_focused(window, cx) {
+                            this.address_wide = false;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
             }
             if matches!(event, InputEvent::Focus | InputEvent::Blur) {
                 cx.notify();
@@ -480,9 +501,12 @@ impl Browser {
             space_epoch: 0,
             layout_epoch: 0,
             moving: None,
+            move_epoch: 0,
             address_wide: false,
             space_slide: 0.,
             space_scroll: ScrollHandle::new(),
+            tab_scroll: Default::default(),
+            shown_tab: None,
             swipe: None,
             space_name,
             renaming: false,
@@ -816,6 +840,35 @@ impl Browser {
         cx.notify();
     }
 
+    /// Keeps the active tab in view: when another comes to the front, or the
+    /// same one shows in another list, the lists scroll just enough.
+    fn follow_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let arrangement = self.arrangement();
+        let list = &self.tab_scroll[match arrangement {
+            layout::Arrangement::Sidebar => 0,
+            layout::Arrangement::Classic => 1,
+            layout::Arrangement::Top => 2,
+        }];
+        // A list ignores the request in the first frame it's drawn in (the
+        // strip comes in partway through a move), so ask again after it.
+        let drawn = list.bounds().size.width > px(0.);
+        let shown = Some((self.tabs[self.active].id, arrangement, drawn));
+        if self.shown_tab == shown {
+            return;
+        }
+        self.shown_tab = shown;
+        self.show_active_tab();
+        cx.on_next_frame(window, |_, _, cx| cx.notify());
+    }
+
+    fn show_active_tab(&self) {
+        let [rows, icons, strip] = &self.tab_scroll;
+        // New Tab leads the sidebar's lists.
+        rows.scroll_to_item(self.active + 1);
+        icons.scroll_to_item(self.active + 1);
+        strip.scroll_to_item(self.active);
+    }
+
     fn new_tab(&mut self, url: String, private: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.new_tab_at(0, None, url, private, window, cx);
     }
@@ -852,6 +905,7 @@ impl Browser {
         let position = position.min(self.tabs.len());
         let mut tab = Tab::new(id, url, private);
         tab.opener = opener;
+        tab.born = Some(std::time::Instant::now());
         self.tabs.insert(position, tab);
         if let Some(blank) = placeholder
             && blank != id
@@ -888,6 +942,7 @@ impl Browser {
             .unwrap_or(0);
         let mut tab = Tab::new(id, url, private);
         tab.opener = opener;
+        tab.born = Some(std::time::Instant::now());
         self.tabs.insert(position, tab);
         if position <= self.active {
             self.active += 1;
@@ -1025,6 +1080,7 @@ impl Browser {
         tab.loading = true;
         tab.revision = 1;
         tab.opener = Some(opener);
+        tab.born = Some(std::time::Instant::now());
         self.tabs.insert(position, tab);
         // Lets a page opened only to start a download hand it back.
         self.popups.insert(id, opener);
@@ -2368,6 +2424,15 @@ impl Browser {
         cx.notify();
     }
     /// Shows a tool in the card in place of the page; the page keeps its tab.
+    /// A tool's button: opens it, or goes back to the page when it's open.
+    fn toggle_tool(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tool == Some(tool) {
+            self.activate(self.active, window, cx);
+        } else {
+            self.show_tool(tool, window, cx);
+        }
+    }
+
     fn show_tool(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
         self.end_find();
         self.close_suggestions();
@@ -2377,6 +2442,8 @@ impl Browser {
                 let _ = page.raw.focus_parent();
             }
         }
+        // Keys go to the shell, so Esc closes the tool.
+        engine::focus_shell(window);
         self.tool = Some(tool);
         if tool == Tool::History {
             self.open_history(window, cx);
@@ -2728,6 +2795,9 @@ fn main() -> anyhow::Result<()> {
             KeyBinding::new(&format!("{modifier}-p"), Print, None),
             KeyBinding::new(&format!("{modifier}-q"), Quit, None),
             KeyBinding::new(&format!("{modifier}-shift-l"), ToggleSidebar, None),
+            // Text fields bind Esc themselves; this is for the rest of the
+            // shell, where it closes History, Settings and the Request Lab.
+            KeyBinding::new("escape", gpui::component::input::Escape, None),
             KeyBinding::new(&format!("{modifier}-z"), menu_bar::EditUndo, None),
             KeyBinding::new(&format!("{modifier}-shift-z"), menu_bar::EditRedo, None),
             KeyBinding::new(&format!("{modifier}-m"), menu_bar::Minimize, None),
