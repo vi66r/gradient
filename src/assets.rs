@@ -56,6 +56,15 @@ const TABS_ON_TOP_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="
 const TABS_IN_SIDEBAR_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>"#;
 const MORE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>"#;
 
+/// A tab folder, closed and open, and a new one.
+pub const FOLDER: &str = "icons/browser-folder.svg";
+pub const FOLDER_OPEN: &str = "icons/browser-folder-open.svg";
+pub const FOLDER_NEW: &str = "icons/browser-folder-new.svg";
+
+const FOLDER_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2.5 3H19a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>"#;
+const FOLDER_OPEN_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17V7a2 2 0 0 1 2-2h4l2.5 3H17a2 2 0 0 1 2 2v1"/><path d="M3.4 18.2 6 12.4a2 2 0 0 1 1.8-1.2h12a1.4 1.4 0 0 1 1.3 2l-2 4.6A2 2 0 0 1 17.300 19H4.200a1 1 0 0 1-.8-.8z"/></svg>"#;
+const FOLDER_NEW_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2.5 3H19a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 11v5"/><path d="M9.500 13.500h5"/></svg>"#;
+
 pub struct Assets;
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
@@ -64,6 +73,9 @@ impl AssetSource for Assets {
             POP_IN => return Ok(Some(Cow::Borrowed(POP_IN_SVG.as_bytes()))),
             TABS_ON_TOP => return Ok(Some(Cow::Borrowed(TABS_ON_TOP_SVG.as_bytes()))),
             TABS_IN_SIDEBAR => return Ok(Some(Cow::Borrowed(TABS_IN_SIDEBAR_SVG.as_bytes()))),
+            FOLDER => return Ok(Some(Cow::Borrowed(FOLDER_SVG.as_bytes()))),
+            FOLDER_OPEN => return Ok(Some(Cow::Borrowed(FOLDER_OPEN_SVG.as_bytes()))),
+            FOLDER_NEW => return Ok(Some(Cow::Borrowed(FOLDER_NEW_SVG.as_bytes()))),
             MORE => return Ok(Some(Cow::Borrowed(MORE_SVG.as_bytes()))),
             _ => {}
         }

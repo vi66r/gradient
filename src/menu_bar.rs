@@ -9,7 +9,7 @@ use crate::agent::Access;
 use crate::{
     ActualSize, AddExtension, Back, Browser, ClearHistory, CloseTab, CopyUrl, DeleteSpace, Find,
     FindNext, FindPrevious, FocusAddress, Forward, Inspect, NewPrivateTab, NewSpace, NewTab,
-    NextSpace, NextTab, OpenFile, PopIn, PopOut, PreviousSpace, PreviousTab, Print, Quit, Reload,
+    NewFolder, NextSpace, NextTab, OpenFile, PopIn, PopOut, PreviousSpace, PreviousTab, Print, Quit, Reload,
     RenameSpace, ReopenTab, RequestLab, ShowHistory, ShowSettings, SitePermissions, TabCommand,
     TabMenu, ToggleAgent, ToggleLayout, ToggleSidebar, ZoomIn, ZoomOut, model, spaces,
 };
@@ -114,9 +114,11 @@ impl Browser {
     }
 
     pub(crate) fn select_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let last = self.tabs.len() - 1;
+        // Those on show: a closed folder's tabs don't count.
+        let shown: Vec<usize> = (0..self.tabs.len()).filter(|&tab| self.tab_shows(tab)).collect();
+        let last = shown.len() - 1;
         let index = if index == 8 { last } else { index.min(last) };
-        self.activate(index, window, cx);
+        self.activate(shown[index], window, cx);
     }
 
     /// Edit ▸ Undo and Redo: the page's own history when it has the
@@ -162,6 +164,7 @@ pub(crate) fn menus(state: &MenuState) -> Vec<Menu> {
             ),
         ));
     }
+    tab_menu.push(MenuItem::action("New Folder with Tab", NewFolder));
     tab_menu.push(MenuItem::separator());
     if let Some(agent) = state.agent {
         tab_menu.push(MenuItem::action(agent.label(), ToggleAgent));

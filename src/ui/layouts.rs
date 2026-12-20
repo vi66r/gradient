@@ -6,8 +6,8 @@ use crate::layout::Arrangement;
 use gpui::component::native_menu::NativeMenu;
 
 /// The tab strip's tabs: wide enough for a title, narrow enough for many.
-const STRIP_TAB_MAX: f32 = 220.;
-const STRIP_TAB_MIN: f32 = 40.;
+pub(super) const STRIP_TAB_MAX: f32 = 220.;
+pub(super) const STRIP_TAB_MIN: f32 = 40.;
 /// Room for the traffic lights at the strip's start.
 const LIGHTS: f32 = 86.;
 
@@ -110,7 +110,7 @@ impl Browser {
         div()
             .flex_shrink_0()
             .px_2()
-            .pb_1()
+            .pb(px(10.))
             .flex()
             .flex_col()
             .gap_1()
@@ -209,16 +209,14 @@ impl Browser {
                             .id("strip-tabs")
                             .flex_1()
                             .min_w_0()
-                            .max_w(px(self.tabs.len() as f32 * (STRIP_TAB_MAX + 4.) - 4.))
+                            .max_w(px(self.strip_width()))
                             .h_full()
                             .flex()
                             .items_center()
                             .gap_1()
                             .overflow_x_scroll()
                             .track_scroll(&self.tab_scroll[2])
-                            .children(
-                                (0..self.tabs.len()).map(|index| self.strip_tab(index, p, window, cx)),
-                            ),
+                            .children(self.tab_list(super::tabs::List::Strip, p, window, cx)),
                     )
                     .child(
                         toolbar_command("new-tab", "New Tab", IconName::Plus, wash, Some(Box::new(NewTab)), true)
@@ -242,6 +240,15 @@ impl Browser {
             )
             .child(div().w(px(4.)))
             .child(self.layout_toggle(wash, cx))
+    }
+
+    /// The most the strip's tabs and folders can use.
+    fn strip_width(&self) -> f32 {
+        let tabs = (0..self.tabs.len()).filter(|&index| self.tab_shows(index)).count();
+        let folders = self.folders().iter().map(|folder| {
+            (64. + folder.name.chars().count() as f32 * 7.5).min(180.) + 4.
+        });
+        tabs as f32 * (STRIP_TAB_MAX + 4.) - 4. + folders.sum::<f32>()
     }
 
     /// The current Space as a chip; a click lists the others.
@@ -302,7 +309,7 @@ impl Browser {
 
     /// A tab in the strip: icon and title, lifted when selected, with ✕
     /// under the pointer. It drags sideways to reorder.
-    fn strip_tab(
+    pub(super) fn strip_tab(
         &self,
         index: usize,
         p: Palette,

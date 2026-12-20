@@ -9,7 +9,7 @@
 //! fields under the outgoing Space and swaps in the incoming Space's. Parked
 //! pages keep running; `tab_mut` finds their tabs for engine events.
 use crate::model::{
-    Layout, MAX_SPACES, SPACE_COLORS, SPACE_NAME_MAX, START, SavedSpace, SavedTab, Session,
+    Layout, MAX_SPACES, SPACE_COLORS, SPACE_NAME_MAX, START, SavedFolder, SavedSpace, SavedTab, Session,
 };
 use crate::{Browser, Tab, engine, lifecycle, model};
 use gpui::{Action, App, Context, Pixels, Point, PromptLevel, Window};
@@ -25,6 +25,7 @@ pub(crate) struct Space {
     /// Tabs in the sidebar or along the top. The Private Space takes the
     /// layout of the Space it was opened from.
     pub layout: Layout,
+    pub folders: Vec<SavedFolder>,
 }
 
 /// A Space that isn't on screen. Its pages keep running.
@@ -32,7 +33,7 @@ pub(crate) struct Space {
 pub(crate) struct Parked {
     pub tabs: Vec<Tab>,
     pub active: usize,
-    pub closed: Vec<SavedTab>,
+    pub closed: Vec<crate::folders::Closed>,
 }
 
 /// Commands from a Space's context menu, which acts on the Space that was
@@ -72,6 +73,7 @@ fn restore(saved: Vec<SavedTab>, next: &mut u64) -> Vec<Tab> {
         .map(|saved| {
             let mut tab = Tab::new(*next, saved.url, false);
             tab.saved.title = saved.title;
+            tab.saved.folder = saved.folder;
             *next += 1;
             tab
         })
@@ -110,17 +112,20 @@ pub(crate) fn restore_session(session: Session) -> Restored {
     for (index, saved) in session.spaces.into_iter().enumerate() {
         // `Session::validate` already checked every ID.
         let id = saved.profile().unwrap_or_else(new_id);
-        let tabs = restore(saved.tabs, &mut next);
+        let mut tabs = restore(saved.tabs, &mut next);
+        let front = tabs[saved.active.min(tabs.len() - 1)].id;
+        crate::folders::arrange(&mut tabs, &saved.folders);
         restored
             .apps
             .extend(saved.apps.into_iter().map(|app| (id, app)));
-        let active = saved.active.min(tabs.len() - 1);
+        let active = tabs.iter().position(|tab| tab.id == front).unwrap_or(0);
         restored.spaces.push(Space {
             id,
             name: saved.name,
             color: saved.color,
             private: false,
             layout: saved.layout,
+            folders: saved.folders,
         });
         if index == current {
             restored.tabs = tabs;
@@ -323,6 +328,7 @@ impl Browser {
                     color: 0,
                     private: true,
                     layout,
+                    folders: Vec::new(),
                 });
                 // Before its first page joins the controller.
                 self.apply_private_extensions(cx);
@@ -388,6 +394,7 @@ impl Browser {
                 color,
                 private: false,
                 layout: self.current_space().layout,
+                folders: Vec::new(),
             },
         );
         if position <= self.space {
@@ -658,23 +665,26 @@ impl Browser {
         }
         let url = self.tab_url(index);
         let title = self.tabs[index].saved.title.clone();
+        let (opener, folder) = (self.tabs[index].opener, self.tabs[index].saved.folder);
         drop(self.tabs.remove(index));
         let mut moved = Tab::new(engine::next_id(&self.ids), url, false);
         moved.saved.title = title;
         let parked = self.parked.entry(target).or_default();
-        // It lands on top; the Space's own current tab stays current.
-        if !parked.tabs.is_empty() {
+        // It lands on top of the loose tabs; the Space's own current tab
+        // stays current.
+        let top = crate::folders::loose_start(&parked.tabs);
+        if !parked.tabs.is_empty() && top <= parked.active {
             parked.active += 1;
         }
-        parked.tabs.insert(0, moved);
+        parked.tabs.insert(top, moved);
         self.prune_downloads();
         if self.tabs.is_empty() {
             self.new_tab(START.into(), false, window, cx);
         } else {
-            let active = if index < self.active {
-                self.active - 1
+            let active = if index != self.active {
+                self.active - usize::from(index < self.active)
             } else {
-                self.active.min(self.tabs.len() - 1)
+                crate::folders::after_closing(&self.tabs, index, opener, folder, None)
             };
             self.activate(active, window, cx);
         }
@@ -706,6 +716,7 @@ impl Browser {
                 saved.push(SavedTab {
                     url: START.into(),
                     title: "New Tab".into(),
+                    folder: None,
                 });
             }
             if anchor == Some(space.id) {
@@ -725,6 +736,7 @@ impl Browser {
                 name: space.name.clone(),
                 color: space.color,
                 layout: space.layout,
+                folders: space.folders.clone(),
                 active: active.min(saved.len() - 1),
                 tabs: saved,
                 apps,
@@ -746,6 +758,7 @@ mod tests {
         work.tabs.push(SavedTab {
             url: "https://example.com/".into(),
             title: "Example".into(),
+            folder: None,
         });
         work.active = 5;
         session.spaces.push(work);

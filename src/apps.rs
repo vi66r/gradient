@@ -150,7 +150,9 @@ impl Browser {
         if self.tabs.is_empty() {
             self.new_tab(START.into(), false, window, cx);
         } else if index == self.active {
-            self.activate(index.min(self.tabs.len() - 1), window, cx);
+            let (opener, folder) = (tab.opener, tab.saved.folder);
+            let next = crate::folders::after_closing(&self.tabs, index, opener, folder, None);
+            self.activate(next, window, cx);
         } else if index < self.active {
             self.active -= 1;
         }
@@ -312,11 +314,14 @@ impl Browser {
                 .map_or(slot.index, |above| above + 1),
             None => 0,
         });
+        let id = tab.id;
         let position = position.min(self.tabs.len());
         self.tabs.insert(position, tab);
         if let Some(page) = &self.tabs[position].page {
             page.adopt(window, true);
         }
+        self.arrange_tabs();
+        let position = self.tabs.iter().position(|tab| tab.id == id).unwrap_or(0);
         self.activate(position, window, cx);
     }
 
@@ -376,7 +381,10 @@ impl Browser {
         remove_window(app.window, cx);
         // ⇧⌘T brings it back, as a tab.
         if saved.url != START {
-            self.closed.push(saved);
+            self.closed.push(crate::folders::Closed {
+                saved,
+                index: crate::folders::loose_start(&self.tabs),
+            });
         }
         self.save();
         cx.notify();

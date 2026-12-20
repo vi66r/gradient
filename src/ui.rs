@@ -143,6 +143,7 @@ const SLIDE: Duration = Duration::from_millis(240);
 pub(crate) const NORMAL: Duration = Duration::from_millis(200);
 
 mod layouts;
+mod tabs;
 
 fn hsla(color: u32) -> Hsla {
     rgb(color).into()
@@ -254,34 +255,7 @@ impl Browser {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(
-                        div()
-                            .id("new-tab")
-                            .role(Role::Button)
-                            .aria_label("New Tab")
-                            .h(px(32.))
-                            .flex_shrink_0()
-                            .px_2()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .rounded(px(R_CONTROL))
-                            .cursor_pointer()
-                            .text_size(px(13.))
-                            .text_color(rgb(p.muted))
-                            .hover(|s| s.bg(rgb(p.hover)).text_color(rgb(p.ink)))
-                            .child(Icon::new(IconName::Plus).size_4())
-                            .child(div().flex_1().child("New Tab"))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .child(if cfg!(target_os = "macos") { "⌘T" } else { "Ctrl+T" }),
-                            )
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                this.new_tab(START.into(), false, w, cx)
-                            })),
-                    )
-                    .children((0..self.tabs.len()).map(|index| self.tab_row(index, p, window, cx)))
+                    .children(self.tab_list(tabs::List::Rows, p, window, cx))
                     .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| {
                         this.space_swipe(event, window, cx)
                     }))
@@ -300,23 +274,15 @@ impl Browser {
                         },
                     ),
             )
-            // Spaces, below the tabs, in a section of their own.
-            .child(self.space_switcher(p, cx))
-            // The footer: downloads, when there are any, then the tools.
-            // Tools: Request Lab as a labeled row (discoverable, shows when
-            // it's open), then History and Settings. Agent sharing is the
-            // page's, so it lives in the toolbar.
+            // Below the tabs, in a panel of its own: the Spaces, downloads
+            // when there are any, and the tools. Agent sharing is the page's,
+            // so it lives with the address.
             .child(
-                div()
-                    .flex_shrink_0()
-                    .mx_2()
-                    .mb_2()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(rgba(if self.dark { 0xffffff14 } else { 0x0f172a14 }))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
+                self.dock()
+                    .p(px(5.))
+                    .gap(px(5.))
+                    .child(self.space_switcher(p, cx))
+                    .child(self.dock_line())
                     .children(
                         self.downloads
                             .iter()
@@ -333,15 +299,15 @@ impl Browser {
                                     .role(Role::Button)
                                     .aria_label("Request lab")
                                     .aria_selected(lab)
-                                    .flex_1()
-                                    .h(px(32.))
-                                    .px_2()
+                                    .h(px(30.))
+                                    .pl_2()
+                                    .pr(px(10.))
                                     .flex()
                                     .items_center()
-                                    .gap_2()
+                                    .gap(px(7.))
                                     .rounded(px(R_CONTROL))
                                     .cursor_pointer()
-                                    .text_size(px(13.))
+                                    .text_size(px(12.5))
                                     .text_color(rgb(if lab { p.ink } else { p.muted }))
                                     .when(lab, |d| d.bg(rgb(p.selected)).shadow_xs())
                                     .when(!lab, |d| {
@@ -351,6 +317,7 @@ impl Browser {
                                     .child("Request Lab")
                                     .on_click(cx.listener(|this, _, w, cx| this.toggle_tool(Tool::Lab, w, cx))),
                             )
+                            .child(div().flex_1())
                             .child(self.tool_button(Tool::History, p, cx))
                             .child(self.tool_button(Tool::Settings, p, cx)),
                     ),
@@ -366,7 +333,7 @@ impl Browser {
         };
         let open = self.tool == Some(tool);
         icon_button(id, title, icon, p)
-            .size(px(32.))
+            .size(px(30.))
             .rounded(px(R_CONTROL))
             .aria_selected(open)
             .when(open, |d| {
@@ -559,7 +526,7 @@ impl Browser {
         let saved = self.spaces.iter().filter(|space| !space.private).count();
         // Roughly: chip padding, dot and gap, plus the name at this size.
         let named = |space: &spaces::Space| 37. + space.name.chars().count().min(16) as f32 * 7.;
-        let room = SIDEBAR - 16. - 32.;
+        let room = SIDEBAR - 16. - 12. - 32.;
         let compact = self.spaces.iter().map(named).sum::<f32>()
             + 4. * self.spaces.len().saturating_sub(1) as f32
             > room;
@@ -698,8 +665,6 @@ impl Browser {
         div()
             .id("spaces")
             .flex_shrink_0()
-            .px_2()
-            .py_1()
             .flex()
             .items_center()
             .gap_1()
@@ -1524,15 +1489,23 @@ impl Render for Browser {
             }))
             .on_action(cx.listener(|this, _: &CloseTab, w, cx| this.close(this.active, w, cx)))
             .on_action(cx.listener(|this, _: &ReopenTab, w, cx| {
-                if let Some(tab) = this.closed.pop() {
-                    this.new_tab(tab.url, false, w, cx);
-                }
+                this.reopen_tab(w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &NewFolder, w, cx| {
+                this.new_folder(Some(this.tabs[this.active].id), w, cx)
+            }))
+            .on_action(cx.listener(|this, action: &folders::FolderMenu, w, cx| {
+                this.folder_command(action, w, cx)
             }))
             .on_action(cx.listener(|this, _: &FocusAddress, w, cx| this.focus_address(w, cx)))
             .on_action(
                 cx.listener(|this, _: &gpui::component::input::Escape, w, cx| {
                     if this.renaming {
                         this.finish_rename(false, w, cx);
+                        return;
+                    }
+                    if this.renaming_folder.is_some() {
+                        this.finish_folder_rename(false, w, cx);
                         return;
                     }
                     if this.find.read(cx).focus_handle(cx).is_focused(w) {
@@ -1557,10 +1530,10 @@ impl Render for Browser {
             .on_action(cx.listener(|this, _: &Forward, _, _| this.history(true)))
             .on_action(cx.listener(|this, _: &Reload, w, cx| this.reload(w, cx)))
             .on_action(cx.listener(|this, _: &NextTab, w, cx| {
-                this.activate((this.active + 1) % this.tabs.len(), w, cx)
+                this.step_tab(true, w, cx)
             }))
             .on_action(cx.listener(|this, _: &PreviousTab, w, cx| {
-                this.activate((this.active + this.tabs.len() - 1) % this.tabs.len(), w, cx)
+                this.step_tab(false, w, cx)
             }))
             .on_action(cx.listener(|this, _: &RequestLab, w, cx| this.show_tool(Tool::Lab, w, cx)))
             .on_action(
@@ -3223,9 +3196,6 @@ impl Browser {
             })
         };
         let wash = if self.dark { 0xffffff14 } else { 0x0f172a0f };
-        let squares: Vec<_> = (0..self.tabs.len())
-            .map(|index| self.tab_square(index, p, window, cx))
-            .collect();
         let spaces = self.spaces.iter().enumerate().map(|(index, space)| {
             let current = index == self.space;
             let id = space.id;
@@ -3282,6 +3252,7 @@ impl Browser {
                     cx.listener(move |this, _, window, cx| this.switch_space(index, window, cx)),
                 )
         });
+        let spaces: Vec<_> = spaces.collect();
         div()
             .flex()
             .flex_col()
@@ -3314,25 +3285,16 @@ impl Browser {
                     .flex_col()
                     .items_center()
                     .gap_1()
-                    .child(
-                        square_button("new-tab", "Open New Tab", IconName::Plus, p)
-                            .size(px(SQUARE))
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                this.new_tab(START.into(), false, w, cx)
-                            })),
-                    )
-                    .children(squares)
+                    .children(self.tab_list(tabs::List::Icons, p, window, cx))
                     .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| {
                         this.space_swipe(event, window, cx)
                     })),
             )
             .child(
-                div()
-                    .flex_shrink_0()
-                    .py_2()
-                    .flex()
-                    .flex_col()
+                self.dock()
                     .items_center()
+                    .w(px(COMPACT - 16.))
+                    .py(px(6.))
                     .gap_1()
                     .children(spaces)
                     .child(
@@ -3342,20 +3304,8 @@ impl Browser {
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.new_space(window, cx)),
                             ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .mx_2()
-                    .mb_2()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(rgba(if self.dark { 0xffffff14 } else { 0x0f172a14 }))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap_1()
+                    )
+                    .child(self.dock_line().w(px(36.)).my_1())
                     // Downloads need the full sidebar; this opens it.
                     .when(
                         self.downloads.iter().any(|download| download.active()),
@@ -3633,7 +3583,12 @@ impl Browser {
             return;
         }
         let active = self.tabs[self.active].id;
-        let tab = self.tabs.remove(from);
+        // It joins the folder it's dragged into, and leaves the tab that
+        // opened it.
+        let folder = self.tabs[to].saved.folder;
+        let mut tab = self.tabs.remove(from);
+        tab.saved.folder = folder;
+        tab.opener = None;
         self.tabs.insert(to, tab);
         self.active = self
             .tabs

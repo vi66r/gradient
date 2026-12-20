@@ -344,7 +344,24 @@ pub fn display_host(value: &str) -> String {
 pub struct SavedTab {
     pub url: String,
     pub title: String,
+    /// The folder it's in, by `SavedFolder::id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<u32>,
 }
+
+/// A folder of tabs in a Space; its tabs name it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedFolder {
+    /// Unique in its Space.
+    pub id: u32,
+    pub name: String,
+    pub open: bool,
+}
+
+/// More folders in a Space than this is a corrupt or hostile session file.
+pub const MAX_FOLDERS: usize = 100;
+/// Longest folder name, in characters.
+pub const FOLDER_NAME_MAX: usize = 60;
 
 /// How many colors a Space can take; see `ui::space_color`.
 pub const SPACE_COLORS: u8 = 8;
@@ -379,6 +396,9 @@ pub struct SavedSpace {
     /// Saved only when it isn't the sidebar, so older files read the same.
     #[serde(default, skip_serializing_if = "Layout::is_sidebar")]
     pub layout: Layout,
+    /// Its tab folders, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<SavedFolder>,
     pub tabs: Vec<SavedTab>,
     pub active: usize,
     /// Pages open in their own app windows, which reopen with the Space.
@@ -405,6 +425,7 @@ impl SavedSpace {
             name: "Personal".into(),
             color: 0,
             layout: Layout::Sidebar,
+            folders: Vec::new(),
             tabs,
             active,
             apps: Vec::new(),
@@ -441,6 +462,7 @@ impl Session {
                 vec![SavedTab {
                     url: START.into(),
                     title: "New Tab".into(),
+                    folder: None,
                 }],
                 0,
             )],
@@ -489,6 +511,11 @@ impl Session {
             }
             if space.name.chars().count() > SPACE_NAME_MAX || space.color >= SPACE_COLORS {
                 bail!("The session contains an invalid Space.");
+            }
+            if space.folders.len() > MAX_FOLDERS
+                || space.folders.iter().any(|folder| folder.name.chars().count() > FOLDER_NAME_MAX)
+            {
+                bail!("The session contains an invalid folder.");
             }
             let apps = space.apps.iter().map(|app| &app.tab);
             for tab in space.tabs.iter().chain(apps) {
@@ -684,6 +711,7 @@ mod tests {
         session.spaces[0].tabs = vec![SavedTab {
             url,
             title: String::new(),
+            folder: None,
         }];
         assert!(session.validate().is_ok());
     }
@@ -725,6 +753,7 @@ mod tests {
             tab: SavedTab {
                 url: "https://mail.example/".into(),
                 title: "Mail".into(),
+                folder: None,
             },
             frame: Some([40., 60., 1000., 760.]),
         });

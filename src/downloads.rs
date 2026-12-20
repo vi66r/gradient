@@ -313,6 +313,7 @@ impl crate::Browser {
         tab.saved = crate::model::SavedTab {
             url: crate::model::START.into(),
             title: "New Tab".into(),
+            folder: None,
         };
         self.dirty = true;
         if index == self.active {

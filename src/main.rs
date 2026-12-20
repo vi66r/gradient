@@ -7,6 +7,7 @@ mod downloads;
 mod engine;
 mod extensions;
 mod favicon;
+mod folders;
 mod history;
 mod history_view;
 mod http_client;
@@ -67,6 +68,7 @@ actions!(
         ActualSize,
         Print,
         NewSpace,
+        NewFolder,
         RenameSpace,
         DeleteSpace,
         NextSpace,
@@ -142,6 +144,7 @@ impl Tab {
                     model::display_host(&url)
                 },
                 url,
+                folder: None,
             },
             private,
             loading: false,
@@ -163,22 +166,6 @@ impl Tab {
             pending_tint: None,
         }
     }
-}
-
-/// Where a tab `opener` opens goes: right below it, after the tabs it opened
-/// before (and theirs), so links opened in a row keep their order. None when
-/// the opener isn't in this list (an app window).
-fn child_position(tabs: &[Tab], opener: u64) -> Option<usize> {
-    let index = tabs.iter().position(|tab| tab.id == opener)?;
-    let mut family = vec![opener];
-    let mut position = index + 1;
-    while let Some(tab) = tabs.get(position)
-        && tab.opener.is_some_and(|parent| family.contains(&parent))
-    {
-        family.push(tab.id);
-        position += 1;
-    }
-    Some(position)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -210,6 +197,10 @@ enum TabCommand {
     PopOut,
     /// Reload the tab in another Space, named by its ID.
     MoveTo([u8; 16]),
+    /// Into a folder, or out of the one it's in.
+    Folder(Option<u32>),
+    /// Into a new folder.
+    NewFolder,
 }
 
 #[derive(Clone, PartialEq, serde::Deserialize, Action)]
@@ -267,13 +258,19 @@ struct Browser {
     /// The current Space's name while it is being edited in the switcher.
     space_name: Entity<InputState>,
     renaming: bool,
+    /// A folder's name while it's being edited, and which one; see `folders.rs`.
+    folder_name: Entity<InputState>,
+    renaming_folder: Option<u32>,
+    /// The front tab, and the one you were on when you opened it: closing it
+    /// right away goes back there. Forgotten once you go to another tab.
+    came_from: Option<(u64, u64)>,
     /// The current Space's data store; also keys its site permissions.
     profile: [u8; 16],
     active: usize,
     ids: engine::Ids,
     /// Remembered "Allow" answers, per profile and site; never for private tabs.
     permissions: permissions::Store,
-    closed: Vec<SavedTab>,
+    closed: Vec<folders::Closed>,
     address: Entity<InputState>,
     /// Find in page. The bar belongs to one tab (`finding`) and closes when
     /// another tab takes over.
@@ -374,6 +371,13 @@ impl Browser {
             cx.subscribe_in(&space_name, window, |this, _, event, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                     this.finish_rename(true, window, cx);
+                }
+            });
+        let folder_name = cx.new(|cx| InputState::new(window, cx).placeholder("Folder name"));
+        let folder_name_events =
+            cx.subscribe_in(&folder_name, window, |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    this.finish_folder_rename(true, window, cx);
                 }
             });
         let history_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search history"));
@@ -495,6 +499,9 @@ impl Browser {
             swipe: None,
             space_name,
             renaming: false,
+            folder_name,
+            renaming_folder: None,
+            came_from: None,
             profile,
             active,
             ids,
@@ -556,6 +563,7 @@ impl Browser {
                 address_events,
                 find_events,
                 space_name_events,
+                folder_name_events,
                 history_events,
                 cx.observe_window_appearance(window, |this, window, cx| {
                     this.follow_appearance(window, cx)
@@ -815,6 +823,9 @@ impl Browser {
                 page.hide();
             }
         }
+        if self.came_from.is_some_and(|(tab, _)| tab != self.tabs[index].id) {
+            self.came_from = None;
+        }
         self.active = index;
         self.tool = None;
         self.reset_suggestions();
@@ -848,19 +859,18 @@ impl Browser {
 
     fn show_active_tab(&self) {
         let [rows, icons, strip] = &self.tab_scroll;
-        // New Tab leads the sidebar's lists.
-        rows.scroll_to_item(self.active + 1);
-        icons.scroll_to_item(self.active + 1);
-        strip.scroll_to_item(self.active);
+        rows.scroll_to_item(self.active_item(false));
+        icons.scroll_to_item(self.active_item(false));
+        strip.scroll_to_item(self.active_item(true));
     }
 
     fn new_tab(&mut self, url: String, private: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.new_tab_at(0, None, url, private, window, cx);
+        self.new_tab_at(folders::Place::Fresh, None, url, private, window, cx);
     }
 
     fn new_tab_at(
         &mut self,
-        position: usize,
+        place: folders::Place,
         opener: Option<u64>,
         url: String,
         private: bool,
@@ -869,10 +879,10 @@ impl Browser {
     ) {
         // Private tabs live in the Private Space; everything opened there is
         // private too.
-        let mut position = position;
+        let mut place = place;
         if private && !self.current_space().private {
             self.enter_private(window, cx);
-            position = 0;
+            place = folders::Place::Fresh;
         }
         // A Space's lone blank tab (a new Space, a fresh Private Space, the
         // last tab closed) gives way to the next tab instead of trailing it.
@@ -886,9 +896,10 @@ impl Browser {
             return;
         }
         let id = engine::next_id(&self.ids);
-        // Newest first: the sidebar reads top-down from what you just opened.
-        let position = position.min(self.tabs.len());
+        let previous = self.tabs.get(self.active).map(|tab| tab.id);
+        let (position, folder) = self.place(place);
         let mut tab = Tab::new(id, url, private);
+        tab.saved.folder = folder;
         tab.opener = opener;
         tab.born = Some(std::time::Instant::now());
         self.tabs.insert(position, tab);
@@ -899,8 +910,10 @@ impl Browser {
         {
             self.tabs.remove(index);
         }
+        self.arrange_tabs();
         let position = self.tabs.iter().position(|tab| tab.id == id).unwrap_or(0);
         self.activate(position, window, cx);
+        self.came_from = previous.map(|previous| (id, previous));
         if self.tabs[self.active].saved.url == START {
             self.focus_address(window, cx);
         }
@@ -922,10 +935,10 @@ impl Browser {
             return;
         }
         let id = engine::next_id(&self.ids);
-        let position = opener
-            .and_then(|opener| child_position(&self.tabs, opener))
-            .unwrap_or(0);
+        let (position, folder) =
+            self.place(opener.map_or(folders::Place::Fresh, folders::Place::After));
         let mut tab = Tab::new(id, url, private);
+        tab.saved.folder = folder;
         tab.opener = opener;
         tab.born = Some(std::time::Instant::now());
         self.tabs.insert(position, tab);
@@ -1058,9 +1071,10 @@ impl Browser {
         let private = index.is_some_and(|index| self.tabs[index].private);
         // Its view starts beside its opener's, which may be an app window.
         page.adopt(window, true);
-        let position = child_position(&self.tabs, opener).unwrap_or(0);
+        let (position, folder) = self.place(folders::Place::After(opener));
         page.set_backdrop(ui::page_color(None, self.dark));
         let mut tab = Tab::new(id, url, private);
+        tab.saved.folder = folder;
         tab.page = Some(page);
         tab.loading = true;
         tab.revision = 1;
@@ -1075,7 +1089,9 @@ impl Browser {
             }
             self.dirty = true;
         } else {
+            let previous = self.tabs[self.active + usize::from(position <= self.active)].id;
             self.activate(position, window, cx);
+            self.came_from = Some((id, previous));
         }
     }
 
@@ -1274,8 +1290,7 @@ impl Browser {
                 if background {
                     self.new_background_tab(Some(id), url, private, window, cx);
                 } else {
-                    let position = child_position(&self.tabs, id).unwrap_or(0);
-                    self.new_tab_at(position, Some(id), url, private, window, cx);
+                    self.new_tab_at(folders::Place::After(id), Some(id), url, private, window, cx);
                 }
                 return;
             }
@@ -1410,8 +1425,8 @@ impl Browser {
         self.request_discard(lifecycle::Discard::Close(self.tabs[index].id), window, cx);
     }
 
-    fn remember_closed(&mut self, saved: SavedTab) {
-        self.closed.push(saved);
+    fn remember_closed(&mut self, saved: SavedTab, index: usize) {
+        self.closed.push(folders::Closed { saved, index });
         if self.closed.len() > 20 {
             self.closed.remove(0);
         }
@@ -1430,11 +1445,13 @@ impl Browser {
         let active = if ids.contains(&active) { keep } else { active };
         let (closing, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.tabs)
             .into_iter()
-            .partition(|tab| ids.contains(&tab.id));
-        self.tabs = kept;
-        // Reopen restores the topmost (newest) of them first.
-        for tab in closing.into_iter().rev().filter(|tab| !tab.private) {
-            self.remember_closed(tab.saved);
+            .enumerate()
+            .partition(|(_, tab)| ids.contains(&tab.id));
+        self.tabs = kept.into_iter().map(|(_, tab)| tab).collect();
+        // Reopen restores the topmost of them first, so each one's place is
+        // there again when its turn comes.
+        for (index, tab) in closing.into_iter().rev().filter(|(_, tab)| !tab.private) {
+            self.remember_closed(tab.saved, index);
         }
         self.prune_downloads();
         match self.tabs.iter().position(|tab| tab.id == active) {
@@ -1448,26 +1465,21 @@ impl Browser {
     fn close_unchecked(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let tab = self.tabs.remove(index);
         if !tab.private {
-            self.remember_closed(tab.saved.clone());
+            self.remember_closed(tab.saved.clone(), index);
         }
-        // Closing the tab you're in takes you back to the one that opened it.
-        let opener = (index == self.active)
-            .then_some(tab.opener)
-            .flatten()
-            .and_then(|opener| self.tabs.iter().position(|tab| tab.id == opener));
+        let (id, opener, folder) = (tab.id, tab.opener, tab.saved.folder);
+        let came_from = self.came_from.filter(|(tab, _)| *tab == id).map(|(_, from)| from);
         drop(tab);
         self.prune_downloads();
         if self.tabs.is_empty() && self.current_space().private {
             self.leave_private(window, cx);
         } else if self.tabs.is_empty() {
             self.new_tab(START.into(), false, window, cx);
-        } else if let Some(opener) = opener {
-            self.activate(opener, window, cx);
         } else {
-            let active = if index < self.active {
-                self.active - 1
+            let active = if index != self.active {
+                self.active - usize::from(index < self.active)
             } else {
-                self.active.min(self.tabs.len() - 1)
+                folders::after_closing(&self.tabs, index, opener, folder, came_from)
             };
             self.activate(active, window, cx);
         }
@@ -1557,6 +1569,22 @@ impl Browser {
             }
             menu = menu.separator().submenu("Move to Space", spaces);
         }
+        let own = tab.saved.folder;
+        let mut folders = NativeMenu::new();
+        for folder in self.folders() {
+            folders = folders.menu_with_disabled(
+                folder.name.clone(),
+                own == Some(folder.id),
+                item(Folder(Some(folder.id))),
+            );
+        }
+        if !self.folders().is_empty() {
+            folders = folders.separator();
+        }
+        menu = menu.submenu("Move to Folder", folders.menu("New Folder", item(NewFolder)));
+        if own.is_some() {
+            menu = menu.menu("Take Out of Folder", item(Folder(None)));
+        }
         menu.separator()
             .menu("Close Tab", item(Close))
             .menu_with_disabled("Close Other Tabs", self.tabs.len() < 2, item(CloseOthers))
@@ -1592,14 +1620,16 @@ impl Browser {
             }
             Duplicate => {
                 let (url, private) = (self.tab_url(index), self.tabs[index].private);
-                // Directly above the original, which is where "newer" lives.
-                self.new_tab_at(index, None, url, private, window, cx);
+                // Below the original, as anything opened from a tab is.
+                self.new_tab_at(folders::Place::After(id), Some(id), url, private, window, cx);
             }
             Suspend => self.request_discard(lifecycle::Discard::Suspend(id), window, cx),
             Resume => self.ensure_page(index, window, cx),
             ToggleAgent => self.toggle_agent_for(index, window, cx),
             Close => self.close(index, window, cx),
             PopOut => self.pop_out(index, window, cx),
+            Folder(folder) => self.move_to_folder(id, folder, cx),
+            NewFolder => self.new_folder(Some(id), window, cx),
             MoveTo(space) => {
                 self.request_discard(lifecycle::Discard::MoveTab { id, space }, window, cx)
             }
@@ -2127,8 +2157,8 @@ impl Browser {
                     if background {
                         self.new_background_tab(Some(id), url, private, window, cx);
                     } else {
-                        let position = child_position(&self.tabs, id).unwrap_or(0);
-                        self.new_tab_at(position, Some(id), url, private, window, cx);
+                        let place = folders::Place::After(id);
+                        self.new_tab_at(place, Some(id), url, private, window, cx);
                     }
                     if self.ids.get() > popup {
                         self.popups.insert(popup, id);
@@ -2901,7 +2931,7 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{START, Tab, child_position};
+    use super::{START, Tab, folders::child_position};
 
     fn tabs(list: &[(u64, Option<u64>)]) -> Vec<Tab> {
         list.iter()

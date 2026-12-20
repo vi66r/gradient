@@ -1147,17 +1147,19 @@ impl Browser {
                 return (self.ids.get() > before).then(|| self.tabs[self.active].id);
             }
             let id = engine::next_id(&self.ids);
-            self.tabs.insert(0, crate::Tab::new(id, url, private));
-            self.active += 1;
+            let (position, _) = self.place(crate::folders::Place::Fresh);
+            self.tabs.insert(position, crate::Tab::new(id, url, private));
+            self.active += usize::from(position <= self.active);
             self.dirty = true;
             return Some(id);
         }
         let id = engine::next_id(&self.ids);
         let parked = self.parked.entry(space).or_default();
-        if !parked.tabs.is_empty() {
+        let top = crate::folders::loose_start(&parked.tabs);
+        if !parked.tabs.is_empty() && top <= parked.active {
             parked.active += 1;
         }
-        parked.tabs.insert(0, crate::Tab::new(id, url, private));
+        parked.tabs.insert(top, crate::Tab::new(id, url, private));
         self.dirty = true;
         Some(id)
     }
