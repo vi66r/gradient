@@ -691,7 +691,7 @@ impl Browser {
                 if id == tab.id => {}
             _ => {
                 self.suggest.cover = Cover::Waiting(tab.id);
-                self.picture_size = Some(page.bounds().size);
+                self.picture_size = Some(page.full_size());
                 page.snapshot(tab.id, self.events.clone());
             }
         }

@@ -23,7 +23,8 @@ const COLLAPSE: Duration = Duration::from_millis(240);
 pub(crate) enum Arrangement {
     /// Tabs, address and navigation in the sidebar; no toolbar.
     Sidebar,
-    /// The compact sidebar beside a toolbar over the page.
+    /// The compact sidebar; the address waits in the page's card, out of
+    /// sight (see `crate::bar`).
     Classic,
     /// A tab strip over a toolbar; no sidebar.
     Top,
@@ -154,6 +155,10 @@ impl Browser {
             Change::Layout(layout) => self.spaces[self.space].layout = layout,
             Change::Compact(compact) => {
                 self.settings.compact_sidebar = compact;
+                if compact {
+                    // Where the address went.
+                    self.peek_bar(cx);
+                }
                 if let Err(error) = self.settings.save(self.store.dir()) {
                     self.notice = Some(format!("Setting not saved: {error}"));
                 }
@@ -192,7 +197,7 @@ mod tests {
     use super::*;
 
     #[core::prelude::v1::test]
-    fn the_compact_sidebar_keeps_its_toolbar() {
+    fn the_compact_sidebar_is_an_arrangement_of_its_own() {
         assert_eq!(Arrangement::of(Layout::Sidebar, false), Arrangement::Sidebar);
         assert_eq!(Arrangement::of(Layout::Sidebar, true), Arrangement::Classic);
         assert_eq!(Arrangement::of(Layout::Top, true), Arrangement::Top);

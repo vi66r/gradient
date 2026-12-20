@@ -99,7 +99,7 @@ impl Browser {
     /// The sidebar's address, with the find bar and extension buttons below
     /// it when there are any.
     pub(super) fn sidebar_address(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let glass = Glass { over_dark: self.dark };
+        let glass = Glass { over_dark: self.dark, solid: None };
         let wash = self.chrome_wash();
         let (background, ink, _) = self.toolbar_look(palette(self.dark));
         let extensions = if self.tool.is_none() {

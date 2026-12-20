@@ -114,6 +114,8 @@ pub enum Event {
     /// A primary click in window coordinates (top-left origin) that native
     /// views may consume before GPUI sees it.
     NativeClick(Point<Pixels>),
+    /// The pointer came to the card's top edge (see `watch_top_edge`).
+    TopEdge,
     /// Something a web extension did or asked for; see `extensions.rs`.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Extension(ExtensionEvent),
@@ -693,6 +695,9 @@ pub struct Page {
     /// The card's bottom-left corner as last clipped; see `set_card_corner`.
     #[cfg(target_os = "macos")]
     rounded_corner: Cell<CardCorners>,
+    /// How far the page has slid down its card, off the address bar. It keeps
+    /// its size, so its foot goes out of sight instead of the page reflowing.
+    slid: Cell<f32>,
 }
 
 impl Drop for Page {
@@ -1006,6 +1011,7 @@ impl Page {
             card: Cell::new(true),
             #[cfg(target_os = "macos")]
             rounded_corner: Cell::new(CardCorners::default()),
+            slid: Cell::new(0.),
         }))
     }
 
@@ -1376,7 +1382,14 @@ impl Page {
                 Some(&host.0),
             );
         }
-        glow.place(host.0.frame(), f64::from(crate::ui::card_radius()));
+        // Around the whole card, the bar the page slid off included.
+        let mut card = host.0.frame();
+        let slid = f64::from(self.slid.get());
+        card.size.height += slid;
+        if container.isFlipped() {
+            card.origin.y -= slid;
+        }
+        glow.place(card, f64::from(crate::ui::card_radius()));
         if glow.isHidden() != host.0.isHidden() {
             glow.setHidden(host.0.isHidden());
         }
@@ -1406,7 +1419,7 @@ impl Page {
             if let Some(host) = self.host.borrow().as_ref() {
                 host.0.removeFromSuperview();
                 container.addSubview(&host.0);
-                round_host(&host.0, card);
+                round_host(&host.0, card.then(|| self.rounded_corner.get()));
             } else {
                 // Not shown yet: the first placement wraps it in a host here.
                 let web = self.raw.webview();
@@ -1440,9 +1453,16 @@ impl Page {
         }
     }
 
-    /// Where the page was last placed, in window coordinates.
-    pub fn bounds(&self) -> Bounds<Pixels> {
-        self.bounds.get()
+    /// How far the page is slid down its card; takes effect when it's next
+    /// placed, with `bounds` the part of it on screen.
+    pub fn slide(&self, by: f32) {
+        self.slid.set(by);
+    }
+
+    /// The whole page's size, with what has slid out of sight.
+    pub fn full_size(&self) -> gpui::Size<Pixels> {
+        let size = self.bounds.get().size;
+        gpui::size(size.width, size.height + gpui::px(self.slid.get()))
     }
 
     /// Moves the page to `bounds` and shows it.
@@ -1477,10 +1497,17 @@ impl Page {
                 .detach();
         }
         #[cfg(target_os = "macos")]
-        if self.card.get() && self.rounded_corner.get() != CARD_CORNER.get() {
-            self.rounded_corner.set(CARD_CORNER.get());
-            if let Some(host) = self.host.borrow().as_ref() {
-                round_host(&host.0, true);
+        if self.card.get() {
+            // Rounded until it's clear of the card's own top corners; then the
+            // bar above it has those, and the page meets it square.
+            let corners = CardCorners {
+                top: self.slid.get() < crate::ui::card_radius(),
+                ..CARD_CORNER.get()
+            };
+            if self.rounded_corner.replace(corners) != corners
+                && let Some(host) = self.host.borrow().as_ref()
+            {
+                round_host(&host.0, Some(corners));
             }
         }
         if self.bounds.replace(bounds) != bounds {
@@ -1555,6 +1582,132 @@ pub fn watch_native_clicks(events: Sender<Event>) {
     std::mem::forget(monitor);
 }
 
+/// The card's top edge on screen, when pointing at it does something: across
+/// the card, from the window's top to just inside the page.
+#[derive(Clone, Copy, PartialEq)]
+pub struct TopEdge {
+    pub left: f32,
+    pub right: f32,
+    /// Where the edge ends and the page begins.
+    pub edge: f32,
+    /// Where the address bar ends once it's showing.
+    pub bar: f32,
+}
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    static TOP_EDGE: Cell<Option<TopEdge>> = const { Cell::new(None) };
+    /// The browser window's number, so other windows' edges don't count.
+    static TOP_EDGE_WINDOW: Cell<isize> = const { Cell::new(0) };
+}
+
+/// Sets the edge `watch_top_edge` reports, or none.
+pub fn set_top_edge(window: &Window, edge: Option<TopEdge>) {
+    #[cfg(target_os = "macos")]
+    {
+        if edge.is_some()
+            && let Some(native) = native_window(window)
+        {
+            TOP_EDGE_WINDOW.set(native.windowNumber());
+        }
+        TOP_EDGE.set(edge);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (window, edge);
+}
+
+/// Where the pointer is against the card's top edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pointer {
+    Away,
+    /// Over where the address bar shows, below the edge itself.
+    Bar,
+    Edge,
+}
+
+impl TopEdge {
+    pub(crate) fn locate(self, x: f32, y: f32) -> Pointer {
+        if x < self.left || x > self.right || y < 0. || y > self.bar {
+            Pointer::Away
+        } else if y <= self.edge {
+            Pointer::Edge
+        } else {
+            Pointer::Bar
+        }
+    }
+}
+
+/// Where the pointer is now, wherever it went: events stop at the window.
+#[cfg(target_os = "macos")]
+pub fn pointer(window: &Window) -> Pointer {
+    let (Some(edge), Some(native)) = (TOP_EDGE.get(), native_window(window)) else {
+        return Pointer::Away;
+    };
+    let frame = native.frame();
+    let at = objc2_app_kit::NSEvent::mouseLocation();
+    edge.locate(
+        (at.x - frame.origin.x) as f32,
+        (frame.origin.y + frame.size.height - at.y) as f32,
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn pointer(_: &Window) -> Pointer {
+    Pointer::Away
+}
+
+/// Whether the pointer is in use: a button down, or a menu open.
+pub fn pointer_busy() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::{NSEvent, NSEventTrackingRunLoopMode};
+        NSEvent::pressedMouseButtons() != 0
+            || objc2_foundation::NSRunLoop::currentRunLoop()
+                .currentMode()
+                .is_some_and(|mode| &*mode == unsafe { NSEventTrackingRunLoopMode })
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+/// Reports the pointer reaching the card's top edge. Over the native page its
+/// moves go to WebKit and GPUI never sees them, as with clicks. One event per
+/// visit, not one per move.
+#[cfg(target_os = "macos")]
+pub fn watch_top_edge(events: Sender<Event>) {
+    use objc2_app_kit::{NSEvent, NSEventMask};
+    use std::ptr::NonNull;
+    let there = Cell::new(false);
+    let handler = block2::RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+        // AppKit delivers monitored events on the main thread.
+        let native = unsafe { event.as_ref() };
+        let at_edge = TOP_EDGE.get().is_some_and(|edge| {
+            let Some(mtm) = objc2::MainThreadMarker::new() else {
+                return false;
+            };
+            let Some(window) = native
+                .window(mtm)
+                .filter(|window| window.windowNumber() == TOP_EDGE_WINDOW.get())
+            else {
+                return false;
+            };
+            let at = native.locationInWindow();
+            let y = window.frame().size.height - at.y;
+            edge.locate(at.x as f32, y as f32) == Pointer::Edge
+        });
+        if at_edge && !there.replace(at_edge) {
+            let _ = events.try_send(Event::TopEdge);
+        }
+        there.set(at_edge);
+        event.as_ptr()
+    });
+    // The monitor lives as long as the app; AppKit copies the handler.
+    let monitor = unsafe {
+        NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::MouseMoved, &handler)
+    };
+    std::mem::forget(monitor);
+}
+
 #[cfg(target_os = "macos")]
 fn native_frame(
     container: &objc2_app_kit::NSView,
@@ -1588,7 +1741,29 @@ fn native_host_needs_update(page: &Page, bounds: Bounds<Pixels>) -> bool {
     if container.class() != NSView::class() {
         return true;
     }
-    host.0.isHidden() == page.visible.get() || host.0.frame() != native_frame(&container, bounds)
+    host.0.isHidden() == page.visible.get()
+        || host.0.frame() != native_frame(&container, bounds)
+        || slid_frame(page, &host.0).is_some()
+}
+
+/// Where the web view belongs in its host, when it isn't there: as tall as the
+/// whole card and level with the host's top, so sliding never resizes it. A
+/// docked Inspector shares the host and WebKit lays the two out, so then (and
+/// while the page is full screen) it's left alone.
+#[cfg(target_os = "macos")]
+fn slid_frame(page: &Page, host: &objc2_app_kit::NSView) -> Option<objc2_foundation::NSRect> {
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+    use wry::WebViewExtMacOS;
+    let web = page.raw.webview();
+    let parent = unsafe { web.superview() }?;
+    if !std::ptr::eq(&*parent, host) || host.subviews().count() != 1 {
+        return None;
+    }
+    let size = host.bounds().size;
+    let slid = f64::from(page.slid.get());
+    let y = if host.isFlipped() { 0. } else { -slid };
+    let frame = NSRect::new(NSPoint::new(0., y), NSSize::new(size.width, size.height + slid));
+    (web.frame() != frame).then_some(frame)
 }
 
 #[cfg(target_os = "macos")]
@@ -1964,17 +2139,19 @@ fn native_window(window: &Window) -> Option<objc2::rc::Retained<objc2_app_kit::N
     view.window()
 }
 
-/// Which of the card's bottom corners it rounds itself; the top ones it
-/// always does. Flush against the window's edge, the window's corner does.
+/// Which of the card's corners a page rounds itself: the top ones unless the
+/// address bar has them, the bottom ones unless they're flush against the
+/// window's edge, where the window's corner does.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct CardCorners {
+    pub top: bool,
     pub bottom_left: bool,
     pub bottom_right: bool,
 }
 
 impl Default for CardCorners {
     fn default() -> Self {
-        Self { bottom_left: true, bottom_right: false }
+        Self { top: true, bottom_left: true, bottom_right: false }
     }
 }
 
@@ -1997,7 +2174,7 @@ pub fn set_card_corners(corners: CardCorners) {
 /// (see `CardCorners`). In an app window the window's own
 /// corners do it all.
 #[cfg(target_os = "macos")]
-fn round_host(host: &objc2_app_kit::NSView, card: bool) {
+fn round_host(host: &objc2_app_kit::NSView, card: Option<CardCorners>) {
     let layer: *mut objc2::runtime::AnyObject = unsafe { objc2::msg_send![host, layer] };
     // SAFETY: the host is layer-backed (`setWantsLayer`) and lives on the
     // UI thread; the layer outlives this call.
@@ -2009,13 +2186,12 @@ fn round_host(host: &objc2_app_kit::NSView, card: bool) {
     const BOTTOM_RIGHT: usize = 2; // kCALayerMaxXMinYCorner
     const TOP_LEFT: usize = 4; // kCALayerMinXMaxYCorner
     const TOP_RIGHT: usize = 8; // kCALayerMaxXMaxYCorner
-    let (radius, corners) = if card {
+    let (radius, corners) = if let Some(card) = card {
         (
             f64::from(crate::ui::card_radius() - 1.),
-            TOP_LEFT
-                | TOP_RIGHT
-                | if CARD_CORNER.get().bottom_left { BOTTOM_LEFT } else { 0 }
-                | if CARD_CORNER.get().bottom_right { BOTTOM_RIGHT } else { 0 },
+            if card.top { TOP_LEFT | TOP_RIGHT } else { 0 }
+                | if card.bottom_left { BOTTOM_LEFT } else { 0 }
+                | if card.bottom_right { BOTTOM_RIGHT } else { 0 },
         )
     } else {
         (0., 0)
@@ -2055,7 +2231,7 @@ fn attach_accessible_native_view(page: &Page) -> anyhow::Result<()> {
             // Clip the page and any docked Inspector to the shell's panel,
             // just inside its 1 px edge; the window's corners clip the rest.
             host.setWantsLayer(true);
-            round_host(&host, page.card.get());
+            round_host(&host, page.card.get().then(|| page.rounded_corner.get()));
             container.addSubview(&host);
             web.removeFromSuperview();
             host.addSubview(&web);
@@ -2074,7 +2250,15 @@ fn attach_accessible_native_view(page: &Page) -> anyhow::Result<()> {
             }
             let frame = native_frame(&container, page.bounds.get());
             if host.0.frame() != frame {
+                // The web view is put in its place below, in one step, so
+                // WebKit never sees a size in between.
+                let alone = host.0.subviews().count() == 1;
+                host.0.setAutoresizesSubviews(!alone);
                 host.0.setFrame(frame);
+                host.0.setAutoresizesSubviews(true);
+            }
+            if let Some(frame) = slid_frame(page, &host.0) {
+                page.raw.webview().setFrame(frame);
             }
             if host.0.isHidden() == page.visible.get() {
                 host.0.setHidden(!page.visible.get());

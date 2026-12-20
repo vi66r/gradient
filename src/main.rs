@@ -2,6 +2,7 @@ extern crate gpui_kit as gpui;
 mod agent;
 mod apps;
 mod assets;
+mod bar;
 mod downloads;
 mod engine;
 mod extensions;
@@ -104,6 +105,8 @@ struct Tab {
     media: Option<TabMedia>,
     /// The page's own color (`0xRRGGBB`); tints the control zone above it.
     tint: Option<u32>,
+    /// The site its current document came from; see `bar.rs`.
+    site: Option<String>,
     /// Latest pending color report; see `settle_tint`.
     tint_epoch: u64,
     /// The page's zoom level, 1.0 at actual size; see `zoom::Zooms`.
@@ -145,6 +148,7 @@ impl Tab {
             revision: 0,
             media: None,
             tint: None,
+            site: None,
             tint_epoch: 0,
             page: None,
             error: None,
@@ -292,6 +296,8 @@ struct Browser {
     remote: suggest::Remote,
     /// Where the address pill was last laid out, for the list beneath it.
     address_bounds: Rc<std::cell::Cell<Bounds<Pixels>>>,
+    /// The compact sidebar's address bar; see `bar.rs`.
+    bar: bar::Bar,
     /// The page's size when its picture was taken: the picture keeps it
     /// while the card changes size around it.
     picture_size: Option<Size<Pixels>>,
@@ -447,6 +453,8 @@ impl Browser {
         let (events, received) = async_channel::bounded(256);
         #[cfg(target_os = "macos")]
         engine::watch_native_clicks(events.clone());
+        #[cfg(target_os = "macos")]
+        engine::watch_top_edge(events.clone());
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = received.recv().await {
                 if this
@@ -506,6 +514,7 @@ impl Browser {
             suggest: Default::default(),
             remote: Default::default(),
             address_bounds: Default::default(),
+            bar: Default::default(),
             picture_size: None,
             focus: cx.focus_handle(),
             events,
@@ -1965,6 +1974,7 @@ impl Browser {
                 self.test_agent_access(id);
             }
             engine::Event::Committed(id) => {
+                self.arrived(id, cx);
                 self.follow_site_zoom(id);
                 self.record_visit(id);
                 // The old document's matches are gone. The bar stays open and
@@ -2161,6 +2171,7 @@ impl Browser {
                     }
                 }
             }
+            engine::Event::TopEdge => return self.top_edge(window, cx),
             engine::Event::NativeClick(point) => {
                 let on_page = self.tool.is_none()
                     && self.tabs[self.active]
