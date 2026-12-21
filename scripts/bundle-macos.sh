@@ -23,9 +23,31 @@ case "$profile" in
     binary=target/universal/gradient ;;
   *) echo 'Usage: scripts/bundle-macos.sh [debug|release|universal]' >&2; exit 1 ;;
 esac
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-bundle="$PWD/dist/Gradient.app"
+version=${GRADIENT_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}
+bundle="${GRADIENT_BUNDLE:-$PWD/dist/Gradient.app}"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
+
+# Updates (src/updates.rs): release builds carry Sparkle, the feed and the
+# public half of the key that signs updates. Debug builds never update.
+# GRADIENT_FEED_URL and GRADIENT_SPARKLE_PUBLIC_KEY stand in for the real ones
+# when testing an update locally.
+updates=
+rm -rf "$bundle/Contents/Frameworks"
+if [ "$profile" != debug ]; then
+  feed=${GRADIENT_FEED_URL:-https://apps.rafi.network/gradient/appcast.xml}
+  public_key=${GRADIENT_SPARKLE_PUBLIC_KEY:-$(cat scripts/sparkle-public-key 2>/dev/null || true)}
+  [ -n "$public_key" ] || { echo 'No scripts/sparkle-public-key: release builds need the update key' >&2; exit 1; }
+  sparkle=$(scripts/fetch-sparkle.sh)
+  mkdir -p "$bundle/Contents/Frameworks"
+  ditto "$sparkle/Sparkle.framework" "$bundle/Contents/Frameworks/Sparkle.framework"
+  # Gradient isn't sandboxed, so Sparkle installs without its XPC services.
+  rm -rf "$bundle/Contents/Frameworks/Sparkle.framework/XPCServices" \
+    "$bundle/Contents/Frameworks/Sparkle.framework/Versions/B/XPCServices"
+  updates="<key>SUFeedURL</key><string>$feed</string>
+<key>SUPublicEDKey</key><string>$public_key</string>
+<key>SUEnableAutomaticChecks</key><true/>
+<key>SUVerifyUpdateBeforeExtraction</key><true/>"
+fi
 cp "$binary" "$bundle/Contents/MacOS/gradient.new"
 mv "$bundle/Contents/MacOS/gradient.new" "$bundle/Contents/MacOS/gradient"
 
@@ -56,6 +78,7 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 <key>CFBundleVersion</key><string>$version</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
+$updates
 <key>NSCameraUsageDescription</key><string>Websites you allow can use the camera.</string>
 <key>NSMicrophoneUsageDescription</key><string>Websites you allow can use the microphone.</string>
 <key>NSLocationUsageDescription</key><string>Websites you allow can use your location.</string>
@@ -75,6 +98,13 @@ PLIST
 # distribution: hardened runtime, secure timestamp and the entitlements the
 # runtime needs for camera, microphone and location. Otherwise ad hoc.
 if [ -n "${SIGNING_IDENTITY:-}" ]; then
+  # Inside out: Sparkle's helpers, then the framework, then the app.
+  sparkle="$bundle/Contents/Frameworks/Sparkle.framework"
+  if [ -d "$sparkle" ]; then
+    for code in "$sparkle/Versions/B/Autoupdate" "$sparkle/Versions/B/Updater.app" "$sparkle"; do
+      codesign --force --options runtime --timestamp --sign "$SIGNING_IDENTITY" "$code"
+    done
+  fi
   codesign --force --options runtime --timestamp \
     --entitlements scripts/gradient.entitlements --sign "$SIGNING_IDENTITY" "$bundle"
 else

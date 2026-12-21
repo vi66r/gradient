@@ -19,7 +19,7 @@ use gpui::{Action, Context, Menu, MenuItem, OsAction, SystemMenuType, Window, ac
 actions!(
     browser,
     [
-        About, Hide, HideOthers, ShowAll, Minimize, ZoomWindow, EditUndo, EditRedo
+        About, CheckForUpdates, Hide, HideOthers, ShowAll, Minimize, ZoomWindow, EditUndo, EditRedo
     ]
 );
 
@@ -42,6 +42,8 @@ pub(crate) struct MenuState {
     space: usize,
     compact: bool,
     top: bool,
+    /// Whether this build updates itself; see `updates.rs`.
+    updates: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -96,6 +98,7 @@ impl Browser {
             space: self.space,
             compact: self.settings.compact_sidebar,
             top: self.current_space().layout == model::Layout::Top,
+            updates: crate::updates::available(),
         }
     }
 
@@ -189,9 +192,12 @@ pub(crate) fn menus(state: &MenuState) -> Vec<Menu> {
         MenuItem::action(name.clone(), spaces::SwitchSpace { index }).checked(index == state.space)
     }));
 
+    let mut app_menu = vec![MenuItem::action("About Gradient", About)];
+    if state.updates {
+        app_menu.push(MenuItem::action("Check for Updates…", CheckForUpdates));
+    }
     vec![
-        Menu::new("Gradient").items([
-            MenuItem::action("About Gradient", About),
+        Menu::new("Gradient").items(app_menu.into_iter().chain([
             MenuItem::separator(),
             MenuItem::action("Settings…", ShowSettings),
             MenuItem::action("Add Extension…", AddExtension),
@@ -203,7 +209,7 @@ pub(crate) fn menus(state: &MenuState) -> Vec<Menu> {
             MenuItem::action("Show All", ShowAll),
             MenuItem::separator(),
             MenuItem::action("Quit Gradient", Quit),
-        ]),
+        ])),
         Menu::new("File").items([
             MenuItem::action("New Tab", NewTab),
             MenuItem::action("New Private Tab", NewPrivateTab),
@@ -295,6 +301,7 @@ mod tests {
             space: 1,
             compact: false,
             top: false,
+            updates: false,
         }
     }
 
@@ -332,6 +339,13 @@ mod tests {
         );
         assert!(!tab(None, true).iter().any(|name| name.contains("Agents")));
         assert!(tab(None, false).contains(&"Resume Tab".into()));
+    }
+
+    #[test]
+    fn only_a_build_that_updates_itself_offers_to() {
+        let app = |updates| names(&menus(&MenuState { updates, ..state(None, true) })[0]);
+        assert_eq!(app(true)[..2], ["About Gradient", "Check for Updates…"]);
+        assert!(!app(false).iter().any(|name| name.contains("Updates")));
     }
 
     #[test]

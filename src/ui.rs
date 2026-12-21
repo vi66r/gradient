@@ -1576,6 +1576,7 @@ impl Render for Browser {
             .on_action(cx.listener(|this, _: &ToggleSidebar, w, cx| this.toggle_sidebar(w, cx)))
             .on_action(cx.listener(|this, _: &ToggleLayout, w, cx| this.toggle_layout(w, cx)))
             .on_action(cx.listener(|_, _: &menu_bar::About, _, _| crate::engine::show_about()))
+            .on_action(cx.listener(|_, _: &menu_bar::CheckForUpdates, _, _| crate::updates::check()))
             .on_action(cx.listener(|_, _: &menu_bar::Hide, _, cx| cx.hide()))
             .on_action(cx.listener(|_, _: &menu_bar::HideOthers, _, cx| cx.hide_other_apps()))
             .on_action(cx.listener(|_, _: &menu_bar::ShowAll, _, cx| cx.unhide_other_apps()))

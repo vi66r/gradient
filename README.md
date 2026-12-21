@@ -17,6 +17,17 @@ The app uses Gradient's leaf with an engraved starburst. `assets/icon.png` is th
 
 To make a notarized release ZIP, sign Xcode in to an account on your Apple team, then run `SIGNING_IDENTITY="Apple Development: …" DEVELOPMENT_TEAM=<team ID> scripts/release-macos.sh`. It builds universal, has Xcode re-sign it with the team's Developer ID and notarize it, verifies the stapled app, and writes `dist/Gradient-<version>-mac.zip`.
 
+Release builds update themselves with [Sparkle 2](https://sparkle-project.org). `scripts/bundle-macos.sh` (any profile but debug) fetches the pinned Sparkle release (`scripts/fetch-sparkle.sh`, checksum-verified, kept in `target/sparkle/`) and writes the feed, `https://apps.rafi.network/gradient/appcast.xml`, and the public update key, `scripts/sparkle-public-key`, into Info.plist. The private key lives only in the credential store as `gradient/SPARKLE_PRIVATE_KEY`. After publishing a ZIP, add it to the feed in the apps-catalog repo, then deploy the catalog:
+
+```sh
+/Users/rafi/Developer/devops/bin/rafi-vault run gradient --only SPARKLE_PRIVATE_KEY --redact-output -- \
+  /usr/bin/python3 /Users/rafi/Developer/skooma-cat/scripts/appcast.py dist/Gradient-<version>-mac.zip \
+  ../apps-catalog/public/gradient/appcast.xml \
+  https://api.rafi.network/storage/v1/object/public/gradient-releases/Gradient-<version>-mac.zip
+```
+
+The feed only ever gains versions; `appcast.py` refuses one that's already there. Debug builds and test copies carry no feed and never look for updates.
+
 For an isolated development profile:
 
 ```sh
@@ -47,6 +58,7 @@ Normal app state lives in `~/Library/Application Support/Gradient`. A profile UU
 - **Where tabs go.** A new tab opens beside the New Tab button: on top of the loose tabs in the sidebar, at the end of a strip. A link or a duplicate opens below its tab, in the same folder. Closing a tab you just opened goes back to the one you were on; reopening one puts it back where it was.
 - **Rearranging tabs.** Drag a tab up or down the sidebar; the list makes room as it passes. Drop a tab on another Space's chip to move it there (it reloads, since Spaces don't share website data).
 - **App windows.** A tab's pop-out button (beside its ✕) or **Tab → Open in App Window** moves the live page into a window of its own, with no sidebar or toolbar: only a slim strip in the page's color. The strip's handle opens Back, Forward and the return button, which moves the page back into the browser window as a tab, in the place it left; nothing reloads either way. The window glides out of the card and back onto it (not with Reduce Motion). The page keeps its Space's sign-ins, permissions and history, and pages it opens in new tabs go to the browser window. App windows reopen at launch where they were.
+- **Updates.** Release builds check for a new version once a day and ask before downloading it (**Gradient → Check for Updates…** checks now). Downloads must carry Gradient's update signature and Developer ID signature, or Sparkle refuses them. A check sends only the app's name and version (in its user agent); Sparkle's system profiling stays off.
 - **Settings** (⌘, or the gear in the sidebar footer) and **History** (⌘Y or the clock) open in the page card, as the Request Lab does. Settings holds the default browser, the search engine and search suggestions for every Space, and the current Space's history, website data, site permissions (agent trust included) and extensions. History lists the Space's pages by day, searchable, with each removable and recent ranges clearable.
 - Address suggestions from history, open tabs and, unless turned off in Settings, the search engine. Only searches are sent to the engine (never addresses), without cookies, and never from the Private Space.
 - Native **Request lab**: HTTP methods, custom headers and body, status/timing/size, formatted JSON responses, and cURL export. Requests run off the UI thread, have a 30-second timeout, and cap displayed responses at 2 MiB. Redirects are returned for inspection rather than automatically followed.

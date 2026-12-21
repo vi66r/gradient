@@ -22,6 +22,7 @@ mod settings;
 mod spaces;
 mod suggest;
 mod ui;
+mod updates;
 mod zoom;
 
 use gpui::component::{
@@ -459,6 +460,7 @@ impl Browser {
         engine::watch_native_clicks(events.clone());
         #[cfg(target_os = "macos")]
         engine::watch_top_edge(events.clone());
+        updates::start();
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = received.recv().await {
                 if this

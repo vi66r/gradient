@@ -822,6 +822,7 @@ impl Render for AppWindow {
             .on_action(|_: &menu_bar::Minimize, window, _| window.minimize_window())
             .on_action(|_: &menu_bar::ZoomWindow, window, _| window.zoom_window())
             .on_action(|_: &menu_bar::About, _, _| engine::show_about())
+            .on_action(|_: &menu_bar::CheckForUpdates, _, _| crate::updates::check())
             .on_action(|_: &menu_bar::Hide, _, cx| cx.hide())
             .on_action(|_: &menu_bar::HideOthers, _, cx| cx.hide_other_apps())
             .on_action(|_: &menu_bar::ShowAll, _, cx| cx.unhide_other_apps())
