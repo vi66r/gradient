@@ -698,6 +698,8 @@ pub struct Page {
     /// How far the page has slid down its card, off the address bar. It keeps
     /// its size, so its foot goes out of sight instead of the page reflowing.
     slid: Cell<f32>,
+    /// How much of the card the address bar takes above the page.
+    bar: Cell<f32>,
 }
 
 impl Drop for Page {
@@ -1012,6 +1014,7 @@ impl Page {
             #[cfg(target_os = "macos")]
             rounded_corner: Cell::new(CardCorners::default()),
             slid: Cell::new(0.),
+            bar: Cell::new(0.),
         }))
     }
 
@@ -1382,12 +1385,12 @@ impl Page {
                 Some(&host.0),
             );
         }
-        // Around the whole card, the bar the page slid off included.
+        // Around the whole card, the bar above the page included.
         let mut card = host.0.frame();
-        let slid = f64::from(self.slid.get());
-        card.size.height += slid;
+        let bar = f64::from(self.bar.get());
+        card.size.height += bar;
         if container.isFlipped() {
-            card.origin.y -= slid;
+            card.origin.y -= bar;
         }
         glow.place(card, f64::from(crate::ui::card_radius()));
         if glow.isHidden() != host.0.isHidden() {
@@ -1416,6 +1419,8 @@ impl Page {
                 }
             };
             self.card.set(card);
+            // An app window has no address bar.
+            self.slide(0., 0.);
             if let Some(host) = self.host.borrow().as_ref() {
                 host.0.removeFromSuperview();
                 container.addSubview(&host.0);
@@ -1453,10 +1458,12 @@ impl Page {
         }
     }
 
-    /// How far the page is slid down its card; takes effect when it's next
-    /// placed, with `bounds` the part of it on screen.
-    pub fn slide(&self, by: f32) {
-        self.slid.set(by);
+    /// The address bar above the page takes `bar`, and the page keeps the
+    /// size it had without `slid` of that, its foot out of sight. Takes effect
+    /// when it's next placed, with `bounds` the part of it on screen.
+    pub fn slide(&self, bar: f32, slid: f32) {
+        self.bar.set(bar);
+        self.slid.set(slid);
     }
 
     /// The whole page's size, with what has slid out of sight.
@@ -1501,7 +1508,7 @@ impl Page {
             // Rounded until it's clear of the card's own top corners; then the
             // bar above it has those, and the page meets it square.
             let corners = CardCorners {
-                top: self.slid.get() < crate::ui::card_radius(),
+                top: self.bar.get() < crate::ui::card_radius(),
                 ..CARD_CORNER.get()
             };
             if self.rounded_corner.replace(corners) != corners

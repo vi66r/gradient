@@ -638,7 +638,7 @@ impl Browser {
             .collect();
     }
 
-    /// The strip's extensions button is shown when the Space has any, or
+    /// The page menu lists extensions when the Space has any, or
     /// when the Private Space runs some.
     pub(crate) fn has_extensions(&self) -> bool {
         let space = self.current_space();
@@ -806,13 +806,8 @@ impl Browser {
         .detach();
     }
 
-    /// The strip's extensions button: each extension's menu, then Add.
-    pub(crate) fn extensions_menu(
-        &self,
-        position: Point<Pixels>,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
+    /// The page menu's Extensions: each extension's menu, then Add.
+    pub(crate) fn extensions_menu(&self) -> gpui::component::native_menu::NativeMenu {
         use gpui::component::native_menu::NativeMenu;
         let current = self.current_space();
         let mut menu = NativeMenu::new();
@@ -828,8 +823,7 @@ impl Browser {
                     );
                 }
             }
-            menu.show(position, window, cx);
-            return;
+            return menu;
         }
         for installed in self.extensions.space(&current.id) {
             menu = menu.submenu(
@@ -839,7 +833,6 @@ impl Browser {
         }
         menu.separator()
             .menu("Add Extension…", Box::new(crate::AddExtension))
-            .show(position, window, cx);
     }
 
     /// A right-click on an extension's toolbar button.

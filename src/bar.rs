@@ -1,7 +1,9 @@
-//! The compact sidebar's address bar: in the card, in the page's own color,
-//! and out of sight until it's wanted. The page slides down off it at its full
-//! size and slides back, so nothing reflows and no picture stands in for it.
+//! The address bar: the top section of the page's card, in the page's own
+//! color. The page sits below it.
 //!
+//! Beside the compact sidebar it's out of sight until it's wanted, unless
+//! `Settings::keep_address_bar`. The page slides down off it at its full size
+//! and slides back, so nothing reflows and no picture stands in for it.
 //! Pointing at the card's top edge shows it, and so does anything that needs
 //! it: editing the address, find, a tab with no page. It shows itself for a
 //! moment on arriving at another site, and once up it waits for a page to
@@ -35,18 +37,32 @@ pub(crate) struct Bar {
 }
 
 impl Browser {
+    /// Whether the bar is always there, with the page laid out below it.
+    pub(crate) fn bar_fixed(&self) -> bool {
+        self.settings.keep_address_bar || self.arrangement() != Arrangement::Classic
+    }
+
+    /// Keeps the bar in sight beside the compact sidebar, or lets it hide.
+    pub(crate) fn toggle_keep_bar(&mut self, cx: &mut Context<Self>) {
+        self.settings.keep_address_bar = !self.settings.keep_address_bar;
+        if let Err(error) = self.settings.save(self.store.dir()) {
+            self.notice = Some(format!("Setting not saved: {error}"));
+        }
+        cx.notify();
+    }
+
     /// Whether the bar should show, decided once per frame.
     pub(crate) fn bar_wanted(&mut self, window: &Window, cx: &Context<Self>) -> bool {
         let tab = &self.tabs[self.active];
         let live = self.tool.is_none() && tab.page.is_some();
-        let wanted = self.arrangement() == Arrangement::Classic
-            && (!live
-                || self.bar.pointer
-                || self.bar.peeking
-                || self.finding == Some(tab.id)
-                || self.suggest.open
-                || self.address_focused(window, cx)
-                || (tab.loading && self.bar.up));
+        let wanted = self.bar_fixed()
+            || !live
+            || self.bar.pointer
+            || self.bar.peeking
+            || self.finding == Some(tab.id)
+            || self.suggest.open
+            || self.address_focused(window, cx)
+            || (tab.loading && self.bar.up);
         self.bar.up = wanted;
         wanted
     }

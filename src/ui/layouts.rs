@@ -1,6 +1,6 @@
-//! The chrome each layout adds (see `crate::layout`): the sidebar's head
-//! row and address, the ⋯ page menu that stands in for the toolbar there,
-//! and the top layout's tab strip.
+//! The chrome around the page (see `crate::layout`): navigation and the ⋯
+//! page menu in the address bar, the sidebar's head row, and the top layout's
+//! tab strip.
 use super::*;
 use crate::layout::Arrangement;
 use gpui::component::native_menu::NativeMenu;
@@ -17,8 +17,7 @@ impl Browser {
         if self.dark { 0xffffff1f } else { 0x0000000f }
     }
 
-    /// Back, Forward and Reload (Stop while the page loads), for the
-    /// toolbar or the sidebar's head row.
+    /// Back, Forward and Reload (Stop while the page loads).
     pub(super) fn nav_buttons(&self, wash: u32, cx: &mut Context<Self>) -> [AnyElement; 3] {
         let tab = &self.tabs[self.active];
         let live = tab.page.is_some() && self.tool.is_none();
@@ -45,7 +44,7 @@ impl Browser {
             toolbar_command("reload", "Reload", IconName::RotateCw, wash, Some(Box::new(Reload)), true)
                 .on_click(cx.listener(|this, _, w, cx| this.reload(w, cx)))
         };
-        [back.into_any_element(), forward.into_any_element(), reload.into_any_element()]
+        [back, forward, reload].map(|button| bar_control(button).into_any_element())
     }
 
     /// Moves this Space's tabs between the sidebar and the top.
@@ -66,13 +65,16 @@ impl Browser {
             .on_click(cx.listener(|this, _, w, cx| this.toggle_layout(w, cx)))
     }
 
-    /// The sidebar layout's first row: the traffic lights, then collapse,
-    /// the layout toggle and navigation. Empty space drags the window.
+    /// The sidebar layout's first row: the traffic lights, then collapse and
+    /// the layout toggle, level with the address bar beside them. Empty space
+    /// drags the window.
     pub(super) fn sidebar_head(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let wash = self.chrome_wash();
         div()
             .id("sidebar-titlebar")
-            .h(px(CONTROL_ZONE))
+            .h(px(HEAD))
+            .pt(px(HEAD - CONTROL_ZONE))
+            .mb(px(6.))
             .flex_shrink_0()
             .px_2()
             .flex()
@@ -92,54 +94,18 @@ impl Browser {
                 .on_click(cx.listener(|this, _, w, cx| this.toggle_sidebar(w, cx))),
             )
             .child(self.layout_toggle(wash, cx))
-            .child(div().w(px(4.)))
-            .children(self.nav_buttons(wash, cx))
     }
 
-    /// The sidebar's address, with the find bar and extension buttons below
-    /// it when there are any.
-    pub(super) fn sidebar_address(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let glass = Glass { over_dark: self.dark, solid: None };
-        let wash = self.chrome_wash();
-        let (background, ink, _) = self.toolbar_look(palette(self.dark));
-        let extensions = if self.tool.is_none() {
-            self.extension_buttons(wash, ink, background, cx)
-        } else {
-            Vec::new()
-        };
-        div()
-            .flex_shrink_0()
-            .px_2()
-            .pb(px(10.))
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(self.address(glass, true, window, cx))
-            .children(self.find_bar(glass, wash, SIDEBAR - 16., window, cx))
-            .when(!extensions.is_empty(), |block| {
-                block.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_0p5()
-                        .px_1()
-                        .children(extensions),
-                )
-            })
-    }
-
-    /// ⋯ in the sidebar's address: the toolbar's page actions, as a menu.
-    pub(super) fn more_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        toolbar_command(
+    /// ⋯ at the address bar's end: what there is to do with the page.
+    pub(super) fn more_button(&self, wash: u32, cx: &mut Context<Self>) -> Stateful<Div> {
+        bar_control(toolbar_command(
             "page-actions",
             "Page actions",
             Icon::default().path(crate::assets::MORE),
-            self.chrome_wash(),
+            wash,
             None,
             true,
-        )
-        .size(px(26.))
-        .rounded(px(R_CONTROL - 4.))
+        ))
         .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
             cx.stop_propagation();
             this.page_menu(event.position(), window, cx);
@@ -174,6 +140,9 @@ impl Browser {
             .menu_with_disabled("Site Permissions…", !addressed, item(Box::new(SitePermissions)))
             .menu_with_disabled("Open in App Window", tab.private || !addressed, item(Box::new(PopOut)))
             .menu_with_disabled("Inspect Page", !live, item(Box::new(Inspect)));
+        if self.has_extensions() {
+            menu = menu.separator().submenu("Extensions", self.extensions_menu());
+        }
         menu.show(position, window, cx);
     }
 

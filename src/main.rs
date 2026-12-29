@@ -78,6 +78,7 @@ actions!(
         PopOut,
         PopIn,
         ToggleSidebar,
+        ToggleKeepBar,
         ToggleLayout,
         Quit
     ]
@@ -217,11 +218,6 @@ enum CopyTarget {
     Curl,
 }
 
-/// Where the traffic lights sit: level with the titlebar row's controls.
-const TRAFFIC_LIGHTS: Point<Pixels> = Point {
-    x: px(16.),
-    y: px(16.),
-};
 
 struct Browser {
     // Native views must drop before the shared Linux WebContext.
@@ -582,7 +578,7 @@ impl Browser {
         {
             engine::round_window(window);
             // The toolbar moved them; put them back in the titlebar row.
-            window.set_traffic_light_position(TRAFFIC_LIGHTS);
+            window.set_traffic_light_position(ui::traffic_lights());
         }
         this.follow_appearance(window, cx);
         // For screenshots of debug builds only: open a tool at launch.
@@ -2860,7 +2856,7 @@ fn main() -> anyhow::Result<()> {
                 titlebar: Some(TitlebarOptions {
                     title: Some("Gradient".into()),
                     appears_transparent: true,
-                    traffic_light_position: Some(TRAFFIC_LIGHTS),
+                    traffic_light_position: Some(ui::traffic_lights()),
                 }),
                 // The shell draws its own titlebar: the toolbar and the
                 // sidebar's top row move the window themselves, so controls

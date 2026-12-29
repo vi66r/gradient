@@ -23,6 +23,9 @@ pub struct Settings {
     /// The sidebar shows tabs as square icons only.
     #[serde(default)]
     pub compact_sidebar: bool,
+    /// The address bar stays in sight beside the compact sidebar too.
+    #[serde(default)]
+    pub keep_address_bar: bool,
 }
 
 impl Default for Settings {
@@ -31,6 +34,7 @@ impl Default for Settings {
             search: SearchEngine::default(),
             suggest_searches: true,
             compact_sidebar: false,
+            keep_address_bar: false,
         }
     }
 }
@@ -79,6 +83,7 @@ mod tests {
             search: SearchEngine::Kagi,
             suggest_searches: false,
             compact_sidebar: true,
+            keep_address_bar: true,
         };
         settings.save(dir.path()).unwrap();
         assert_eq!(Settings::load(dir.path()), settings);
@@ -89,6 +94,7 @@ mod tests {
             "older files say nothing"
         );
         assert!(!Settings::load(dir.path()).compact_sidebar);
+        assert!(!Settings::load(dir.path()).keep_address_bar);
         fs::write(path(dir.path()), b"not json").unwrap();
         assert_eq!(Settings::load(dir.path()), Settings::default());
     }

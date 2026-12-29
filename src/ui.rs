@@ -82,18 +82,25 @@ pub(crate) fn sidebar_width() -> f32 {
 
 thread_local! {
     /// How far down the window the page card starts, as last drawn.
-    static CARD_TOP: std::cell::Cell<f32> = const { std::cell::Cell::new(CONTROL_ZONE) };
+    static CARD_TOP: std::cell::Cell<f32> = const { std::cell::Cell::new(CARD_MARGIN) };
 }
 
-/// The page card's top edge in the window now: under the tab
-/// strip and toolbar, or near the top beside the sidebar.
+/// The page card's top edge in the window now: under the tab strip, or near
+/// the top beside the sidebar.
 pub(crate) fn card_top() -> f32 {
     CARD_TOP.with(|top| top.get())
 }
 
+/// Where the traffic lights sit: level with the tab strip's controls, or with
+/// the address bar's beside the sidebar. In between while the layout moves.
+pub(crate) fn traffic_lights() -> Point<Pixels> {
+    let strip = ((card_top() - CARD_MARGIN) / (CONTROL_ZONE - CARD_MARGIN)).clamp(0., 1.);
+    point(px(16.), px(16. + (HEAD - CONTROL_ZONE) * (1. - strip)))
+}
+
 thread_local! {
-    /// How far the page has slid down its card, off the address bar, as last
-    /// drawn (see `crate::bar`).
+    /// How much of the card's top the address bar takes, as last drawn (see
+    /// `crate::bar`).
     static BAR_SLIDE: std::cell::Cell<f32> = const { std::cell::Cell::new(0.) };
 }
 
@@ -121,9 +128,15 @@ pub(crate) fn card_inset() -> f32 {
 pub(crate) fn card_radius() -> f32 {
     (engine::window_radius() - CARD_MARGIN).max(R_CONTROL)
 }
-/// The titlebar row: the traffic lights over the sidebar, the toolbar over
-/// the page card. Window chrome, in the palette's colors whatever the page.
+/// A row of controls at the window's top: the address bar, the tab strip.
 pub(crate) const CONTROL_ZONE: f32 = 44.;
+/// The sidebar's first row, its controls level with the address bar's: that's
+/// the card's margin and hairline lower than a row at the window's edge.
+const HEAD: f32 = CONTROL_ZONE + CARD_MARGIN + 1.;
+/// The address bar's field and buttons. Centered in the bar they sit 6px in
+/// from the card, so `R_CONTROL` is the card's radius less that.
+const BAR_CONTROL: f32 = 32.;
+const BAR_INSET: f32 = (CONTROL_ZONE - BAR_CONTROL) / 2.;
 /// Radius scale. Controls (address field, tab cells, rows) share one radius,
 /// standalone buttons a step smaller, and anything nested inside a control
 /// uses the control's radius minus its inset, so curves stay concentric.
@@ -133,8 +146,6 @@ const R_BUTTON: f32 = 10.;
 const MEDIA_STRIP: f32 = 30.;
 /// The find bar's width when open; it eases open from nothing.
 const FIND_BAR: f32 = 264.;
-/// The address field's width while typing in the sidebar layout, where it
-/// widens over the page.
 /// The suggestions list's radius: the pill's curve, a step tighter.
 const R_LIST: f32 = 14.;
 const FAST: Duration = Duration::from_millis(140);
@@ -241,9 +252,7 @@ impl Browser {
             .w(px(SIDEBAR))
             .flex_shrink_0()
             .h_full()
-            // The traffic lights' row with navigation, then the address.
             .child(self.sidebar_head(cx))
-            .child(self.sidebar_address(window, cx))
             .child(
                 div()
                     .id("tab-list")
@@ -1314,9 +1323,8 @@ impl Render for Browser {
         if !self.covering() && reveal < 0.01 {
             self.uncover(window, cx);
         }
-        // The page slides off its address bar, or back over it. The toolbar of
-        // the tabs-on-top layout goes first: they're the same controls.
-        let bar = self.bar_wanted(window, cx) && card_top() < CARD_MARGIN + 0.5;
+        // The page slides off its address bar, or back over it.
+        let bar = self.bar_wanted(window, cx);
         let slide = motion::transition(
             format!("bar-{}", self.layout_epoch),
             if bar { CONTROL_ZONE } else { 0. },
@@ -1332,7 +1340,7 @@ impl Render for Browser {
         let live = self.tool.is_none() && self.tabs[self.active].page.is_some();
         engine::set_top_edge(
             window,
-            (live && self.arrangement() == Arrangement::Classic).then(|| engine::TopEdge {
+            (live && !self.bar_fixed()).then(|| engine::TopEdge {
                 left: sidebar_width(),
                 right: f32::from(window.viewport_size().width),
                 edge: card_top() + 3.,
@@ -1340,7 +1348,10 @@ impl Render for Browser {
             }),
         );
         if let Some(page) = self.tabs[self.active].page.as_ref() {
-            page.slide(slide);
+            // Below a bar that stays, the page is laid out in what's left, once
+            // the bar has arrived.
+            let settled = self.bar_fixed() && slide >= CONTROL_ZONE;
+            page.slide(slide, if settled { 0. } else { slide });
         }
         let tool_view = self.tool.map(|tool| -> (AnyElement, SharedString) {
             match tool {
@@ -1423,11 +1434,18 @@ impl Render for Browser {
             )
             .into_any_element()
         };
-        // The theme's caret is a fixed primary; the chrome's ink reads on
-        // the veil in every Space color.
-        let caret: Hsla = rgb(p.ink).into();
-        if cx.theme().caret != caret {
-            Theme::global_mut(cx).caret = caret;
+        // Text fields take their ink from the theme. While one in the address
+        // bar is in use it's the ink that reads on the page's color there.
+        let on_page = self.address_focused(window, cx) || self.finding.is_some();
+        let dark = if on_page { luminance(self.bar_ground(p)) <= 0.4 } else { self.dark };
+        let ink = palette(dark);
+        let caret = hsla(ink.ink);
+        if cx.theme().caret != caret || cx.theme().foreground != caret {
+            let theme = Theme::global_mut(cx);
+            theme.caret = caret;
+            theme.foreground = caret;
+            theme.muted_foreground = hsla(ink.muted);
+            theme.selection = hsla(ink.accent).opacity(0.32);
         }
         let full_width = self.arrangement() == Arrangement::Top;
         // Clear of the window's right and bottom edges beside the sidebar.
@@ -1574,6 +1592,7 @@ impl Render for Browser {
             .on_action(cx.listener(|this, _: &ClearHistory, w, cx| this.clear_history(w, cx)))
             .on_action(cx.listener(|this, _: &PopOut, w, cx| this.pop_out(this.active, w, cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, w, cx| this.toggle_sidebar(w, cx)))
+            .on_action(cx.listener(|this, _: &ToggleKeepBar, _, cx| this.toggle_keep_bar(cx)))
             .on_action(cx.listener(|this, _: &ToggleLayout, w, cx| this.toggle_layout(w, cx)))
             .on_action(cx.listener(|_, _: &menu_bar::About, _, _| crate::engine::show_about()))
             .on_action(cx.listener(|_, _: &menu_bar::CheckForUpdates, _, _| crate::updates::check()))
@@ -1601,7 +1620,7 @@ impl Render for Browser {
                     .flex_col()
                     .pr(px(inset))
                     .pb(px(inset))
-                    .child(self.top_chrome(p, window, cx))
+                    .child(self.top_chrome(window, cx))
                     .children(self.download_shelf(window, cx))
                     .child(
                         div()
@@ -1751,15 +1770,13 @@ fn panel_shadow(dark: bool) -> Vec<BoxShadow> {
 }
 
 impl Browser {
-    /// What sits above the page card: the tab strip and toolbar (tabs on
-    /// top), or a margin (beside the sidebar).
-    /// Its height moves with the layout toggle; whatever doesn't fit is
-    /// clipped from the top, so rows slide in and out from above.
-    fn top_chrome(&self, p: Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let arrangement = self.arrangement();
-        let target = match arrangement {
+    /// What sits above the page card: the tab strip (tabs on top), or a margin
+    /// (beside the sidebar). Its height moves with the layout toggle; the
+    /// strip is clipped from the top, so it slides in and out from above.
+    fn top_chrome(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let target = match self.arrangement() {
             Arrangement::Sidebar | Arrangement::Classic => CARD_MARGIN,
-            Arrangement::Top => 2. * CONTROL_ZONE,
+            Arrangement::Top => CONTROL_ZONE,
         };
         let height = motion::transition(
             format!("card-top-{}", self.layout_epoch),
@@ -1768,8 +1785,15 @@ impl Browser {
             window,
             cx,
         );
+        let before = traffic_lights();
         CARD_TOP.with(|top| top.set(height));
-        let area = div()
+        let lights = traffic_lights();
+        if lights != before {
+            // AppKit may call back into the window as they move.
+            window.defer(cx, move |window, _| window.set_traffic_light_position(lights));
+        }
+        let shown = ((height - CARD_MARGIN) / (CONTROL_ZONE - CARD_MARGIN)).clamp(0., 1.);
+        div()
             .id("top-chrome")
             .h(px(height))
             .flex_shrink_0()
@@ -1777,18 +1801,10 @@ impl Browser {
             .flex()
             .flex_col()
             .justify_end()
-            .on_mouse_down(MouseButton::Left, move_window);
-        if height < CARD_MARGIN + 0.5 {
-            return area.into_any_element();
-        }
-        // The toolbar is whole once there's room for it; the strip above it
-        // is clipped until then.
-        let shown = ((height - CARD_MARGIN) / (CONTROL_ZONE - CARD_MARGIN)).clamp(0., 1.);
-        area.opacity(shown)
-            .when(height > CONTROL_ZONE + 0.5, |area| {
-                area.child(self.tab_strip(window, cx))
+            .on_mouse_down(MouseButton::Left, move_window)
+            .when(shown > 0.01, |area| {
+                area.opacity(shown).child(self.tab_strip(window, cx))
             })
-            .child(self.control_zone(p, None, window, cx))
             .into_any_element()
     }
 
@@ -1827,162 +1843,74 @@ impl Browser {
             .rounded_tl(px(card_radius() - 1.))
             .rounded_tr(px(card_radius() - 1.))
             .bg(Hsla::from(shade))
-            .child(self.control_zone(p, Some(ground), window, cx))
+            .child(self.bar_controls(ground, window, cx))
             .into_any_element()
     }
 
-    /// The toolbar's solid surface (for the suggestions list), its ink, and
-    /// whether that ink is light. The toolbar is chrome over the Space's
-    /// frosted veil, so it never takes the page's color.
-    fn toolbar_look(&self, p: Palette) -> (u32, u32, bool) {
-        (p.card, p.ink, self.dark)
-    }
-
-    /// The toolbar in the titlebar row, above the page card: navigation, a
-    /// borderless address and page actions. Empty space drags the window
-    /// (double-click zooms); controls keep their clicks to themselves.
-    /// In the card (`ground`, the page's color) it's an address bar instead,
-    /// in ink that reads there.
-    fn control_zone(
+    /// What's in the address bar: navigation, the address across the width
+    /// that's left, and the page's own buttons, in ink that reads on `ground`
+    /// (the page's color). Empty space drags the window (double-click zooms);
+    /// controls keep their clicks to themselves.
+    fn bar_controls(
         &self,
-        p: Palette,
-        ground: Option<u32>,
+        ground: u32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let tab = &self.tabs[self.active];
-        let (background, ink, over_dark) = match ground {
-            Some(ground) if luminance(ground) > 0.4 => (ground, LIGHT.ink, false),
-            Some(ground) => (ground, DARK.ink, true),
-            None => self.toolbar_look(p),
-        };
-        let glass = Glass {
-            over_dark,
-            // The fields' text is the theme's, which a page's color may hide.
-            solid: (over_dark != self.dark).then_some((p.card, p.ink)),
-        };
+        let over_dark = luminance(ground) <= 0.4;
+        let glass = Glass { over_dark };
         // Colors that mean something, in the shade that reads on this ground.
         let p = palette(over_dark);
-        // Hover washes that work on any Space color.
+        // Hover washes that work on any page's color.
         let wash = if over_dark { 0xffffff1f } else { 0x0000000f };
-        let live = tab.page.is_some() && self.tool.is_none();
-        let addressed = tab.saved.url != START;
-        let copied = self.copy_feedback == Some(CopyTarget::Address);
+        let addressed = tab.saved.url != START && self.tool.is_none();
         div()
-            .id("control-zone")
+            .id("bar-controls")
             .h(px(CONTROL_ZONE))
             .flex_shrink_0()
             .relative()
-            .px_2()
+            .px(px(BAR_INSET))
             .flex()
             .items_center()
-            .gap_0p5()
-            .text_color(rgb(ink))
+            .gap(px(2.))
+            .text_color(rgb(p.ink))
             .children(self.nav_buttons(wash, cx))
-            .child(self.address(glass, false, window, cx))
-            .child(div().flex_1().h_full())
-            .when(live && !zoom::is_actual_size(tab.zoom), |strip| {
-                strip.child(
-                    div()
-                        .id("zoom-level")
-                        .role(Role::Button)
-                        .aria_label("Reset zoom to actual size")
-                        .h(px(28.))
-                        .px_2()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .rounded(px(R_BUTTON))
-                        .cursor_pointer()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .opacity(0.72)
-                        .hover(move |s| s.bg(rgba(wash)).opacity(1.))
-                        .active(|s| s.opacity(0.55))
-                        .tooltip(placed(|| {
-                            Tooltip::new("Actual size").action(&ActualSize, None)
-                        }))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, _, cx| this.zoom_by(None, cx)))
-                        .child(format!("{}%", (tab.zoom * 100.).round()))
-                        .with_animation(
-                            "zoom-level-enter",
-                            Animation::new(NORMAL).with_easing(ease_out_quint()),
-                            |badge, delta| badge.opacity(0.72 * delta),
-                        ),
-                )
-            })
+            .child(self.address(glass, window, cx))
             .children(
-                self.find_bar(glass, wash, FIND_BAR, window, cx)
-                    .map(|bar| div().mx_1().child(bar)),
+                self.find_bar(glass, wash, window, cx)
+                    .map(|bar| div().mr_1().child(bar)),
             )
-            .when(addressed && self.tool.is_none(), |strip| {
-                strip.child(self.share_button(p, over_dark, wash, cx))
+            .when(self.tool.is_none(), |bar| {
+                bar.children(self.extension_buttons(wash, p.ink, ground, cx))
             })
-            .when(addressed, |strip| {
-                strip.child(
-                    toolbar_command(
-                        "copy-url",
-                        if copied {
-                            "Address copied"
-                        } else {
-                            "Copy address"
-                        },
-                        if copied {
-                            IconName::Check
-                        } else {
-                            IconName::Copy
-                        },
-                        wash,
-                        Some(Box::new(CopyUrl)),
-                        true,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.copy_url(cx)))
-                    .with_animation(
-                        ("copy-feedback", self.copy_epoch),
-                        Animation::new(NORMAL).with_easing(ease_out_quint()),
-                        |button, delta| button.opacity(0.4 + 0.6 * delta),
-                    ),
-                )
-            })
-            .when(live, |strip| {
-                strip.child(
-                    toolbar_command("inspector", "Inspect page", IconName::Code, wash, Some(Box::new(Inspect)), true).on_click(
-                        cx.listener(|this, _, _, _| {
-                            if let Some(page) = &this.tabs[this.active].page {
-                                page.raw.open_devtools();
-                            }
-                        }),
-                    ),
-                )
-            })
-            .when(self.tool.is_none(), |strip| {
-                strip.children(self.extension_buttons(wash, ink, background, cx))
-            })
-            .when(self.tool.is_none() && self.has_extensions(), |strip| {
-                strip.child(
-                    toolbar_button("extensions", "Extensions", IconName::Puzzle, wash).on_click(
-                        cx.listener(|this, event: &ClickEvent, window, cx| {
-                            this.extensions_menu(event.position(), window, cx)
-                        }),
-                    ),
-                )
-            })
+            .when(addressed, |bar| bar.child(self.share_button(p, over_dark, wash, cx)))
+            .child(self.more_button(wash, cx))
+            // Where the bar ends and the page begins.
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .w_full()
+                    .h(px(1.))
+                    .bg(if over_dark { white(0.07) } else { black(0.08) }),
+            )
             .on_mouse_down(MouseButton::Left, move_window)
     }
 
-    /// Sharing the tab with agents, beside the page it shares: a labeled
-    /// button, and a chip in the agents' color while it's on.
+    /// Sharing the tab with agents, beside the page it shares: a button, and
+    /// a labeled chip in the agents' color while it's on.
     fn share_button(&self, p: Palette, dark: bool, wash: u32, cx: &mut Context<Self>) -> Stateful<Div> {
         let access = self.agent_access(&self.tabs[self.active]);
         let trusted = access.as_ref().is_some_and(|a| a.trusted());
         let (label, tip) = match &access {
             Some(_) if trusted => (
-                "Trusted",
+                Some("Trusted"),
                 "Agents have full access to this site. Click to stop trusting it.",
             ),
-            Some(_) => ("Shared", "Agents can see this tab. Click to stop sharing."),
-            None => ("Share", "Share this tab with agents"),
+            Some(_) => (Some("Shared"), "Agents can see this tab. Click to stop sharing."),
+            None => (None, "Share this tab with agents"),
         };
         let ink = agent_color(p, dark, trusted);
         div()
@@ -1990,32 +1918,33 @@ impl Browser {
             .role(Role::Button)
             .aria_label(tip)
             .aria_selected(access.is_some())
-            .h(px(28.))
-            .pl(px(8.))
-            .pr(px(10.))
+            .h(px(BAR_CONTROL))
             .flex_shrink_0()
             .flex()
             .items_center()
+            .justify_center()
             .gap(px(6.))
-            .rounded(px(R_BUTTON))
+            .rounded(px(R_CONTROL))
             .cursor_pointer()
             .text_size(px(12.))
             .font_weight(FontWeight::MEDIUM)
             .map(|chip| {
                 if access.is_some() {
-                    chip.bg(rgba((ink << 8) | 0x24))
+                    chip.pl(px(9.))
+                        .pr(px(11.))
+                        .bg(rgba((ink << 8) | 0x24))
                         .text_color(rgb(ink))
                         .hover(move |s| s.bg(rgba((ink << 8) | 0x38)))
                 } else {
-                    chip.opacity(0.72).hover(move |s| s.bg(rgba(wash)).opacity(1.))
+                    chip.w(px(BAR_CONTROL)).opacity(0.72).hover(move |s| s.bg(rgba(wash)).opacity(1.))
                 }
             })
             .active(|s| s.opacity(0.55))
             .tooltip(placed(move || Tooltip::new(tip).action(&ToggleAgent, None)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, w, cx| this.toggle_agent(w, cx)))
-            .child(Icon::new(IconName::Bot).size(px(15.)))
-            .child(label)
+            .child(Icon::new(IconName::Bot).size_4())
+            .children(label)
     }
 
     /// Extensions' toolbar buttons: their own icons at full color, a
@@ -2049,12 +1978,12 @@ impl Browser {
                     .role(Role::Button)
                     .aria_label(action.label.clone())
                     .relative()
-                    .size(px(28.))
+                    .size(px(BAR_CONTROL))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(R_BUTTON))
+                    .rounded(px(R_CONTROL))
                     .tooltip(placed(move || Tooltip::new(tip.clone())))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_down(
@@ -2114,15 +2043,13 @@ impl Browser {
             .collect()
     }
 
-    /// Find in page: the same lifted glass pill the address becomes while
-    /// editing, beside it on the strip. It eases open and closed in width,
+    /// Find in page: a field like the address, beside it on the bar. It eases open and closed in width,
     /// the address giving way, with its contents laid out at full width so
     /// they never reflow mid-motion. Enter and ⇧Enter step through matches.
     fn find_bar(
         &self,
         glass: Glass,
         wash: u32,
-        width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -2142,16 +2069,16 @@ impl Browser {
             .then(|| self.find_matches.map(find_label))
             .flatten();
         let control = |id: &'static str, title: &str, icon: IconName| {
-            toolbar_control(id, title, icon, wash, 22.).rounded_full()
+            toolbar_control(id, title, icon, wash, 24.).rounded(px(R_CONTROL - 4.))
         };
         Some(
             div()
                 .id("find")
                 .flex_shrink_0()
-                .w(px(width * reveal))
-                .h(px(30.))
+                .w(px(FIND_BAR * reveal))
+                .h(px(BAR_CONTROL))
                 .overflow_hidden()
-                .rounded_full()
+                .rounded(px(R_CONTROL))
                 .bg(glass.fill(reveal))
                 .border_1()
                 .border_color(glass.edge(reveal))
@@ -2159,13 +2086,12 @@ impl Browser {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()
-                        .w(px(width - 2.))
+                        .w(px(FIND_BAR - 2.))
                         .h_full()
                         .flex()
                         .items_center()
                         .pr(px(3.))
                         .opacity(reveal)
-                        .when_some(glass.typed_ink(), |row, ink| row.text_color(ink))
                         .child(
                             div().flex_1().min_w_0().h_full().child(
                                 Input::new(&self.find)
@@ -2207,61 +2133,48 @@ impl Browser {
         )
     }
 
-    /// The address, filling the toolbar between the buttons. At rest it is
-    /// just the site's icon and host on the toolbar itself, left-aligned,
-    /// with no field around it. Editing lifts a glass pill out of the toolbar
-    /// (fill, hairline and shadow ease in together) while the content
-    /// cross-fades, and both states share one layout so nothing jumps.
-    /// Dragging the resting address moves the window, since it covers most
-    /// of the toolbar's drag area.
-    /// The address field. In the toolbar, a pill; in the sidebar
-    /// (`sidebar`), a field the column's width that widens over the page
-    /// while you type, with the page actions behind its ⋯.
-    fn address(
-        &self,
-        glass: Glass,
-        sidebar: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// The address, across the bar between the buttons: the site in full ink
+    /// and the rest of the address quieter. Editing rings the same field in
+    /// place, and both states share one layout so nothing jumps. Dragging the
+    /// resting address moves the window, since it covers most of the bar.
+    fn address(&self, glass: Glass, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let tab = &self.tabs[self.active];
         let editing = self.address.read(cx).focus_handle(cx).is_focused(window);
+        let accent = palette(glass.over_dark).accent;
         let lift = motion::transition(
             "address-lift",
             if editing { 1. } else { 0. },
-            Transition::new(NORMAL),
+            Transition::new(FAST),
             window,
             cx,
         );
         let field = div()
             .id("address")
+            .flex_1()
+            .min_w(px(120.))
+            .h(px(BAR_CONTROL))
+            .mx(px(4.))
             .flex()
             .items_center()
             .border_1()
-            .map(|field| {
-                if sidebar {
-                    field
-                        .w_full()
-                        .flex_shrink_0()
-                        .h(px(34.))
-                        .rounded(px(R_CONTROL))
-                        .bg(glass.field_fill(lift))
-                        .border_color(glass.field_edge(lift))
-                } else {
-                    // Its own width, giving way first when the toolbar runs
-                    // short; the spacer after it takes what's left over.
-                    field
-                        .w(px(640.))
-                        .flex_shrink(1.)
-                        .min_w(px(120.))
-                        .h(px(30.))
-                        .ml(px(6.))
-                        .mr_1()
-                        .rounded_full()
-                        .bg(glass.field_fill(lift))
-                        .border_color(glass.field_edge(lift))
-                        .shadow(glass.shadow(lift))
-                }
+            .rounded(px(R_CONTROL))
+            .bg(glass.field_fill(lift))
+            .border_color(hsla(accent).opacity(lift))
+            .relative()
+            // The focus ring's outer band. A shadow would show through the
+            // field's translucent fill.
+            .when(lift > 0.01, |field| {
+                field.child(
+                    div()
+                        .absolute()
+                        .top(px(-3.))
+                        .bottom(px(-3.))
+                        .left(px(-3.))
+                        .right(px(-3.))
+                        .rounded(px(R_CONTROL + 2.))
+                        .border_2()
+                        .border_color(hsla(accent).opacity(0.24 * lift)),
+                )
             });
         let content = div()
             .size_full()
@@ -2296,7 +2209,7 @@ impl Browser {
                         .size_full(),
                 )
                 .child(
-                    content.when_some(glass.typed_ink(), |content, ink| content.text_color(ink)).child(
+                    content.child(
                         Input::new(&self.address)
                             .appearance(false)
                             .aria_label("Search or enter address")
@@ -2311,10 +2224,10 @@ impl Browser {
                 .into_any_element();
         }
         let url = &tab.saved.url;
-        let (icon, text, placeholder) = if url == START {
+        let (icon, (site, rest), placeholder) = if url == START {
             (
                 IconName::Search,
-                "Search or enter address".to_string(),
+                ("Search or enter address".to_string(), String::new()),
                 true,
             )
         } else {
@@ -2328,13 +2241,13 @@ impl Browser {
                 } else {
                     IconName::Globe
                 },
-                address_label(url),
+                address_parts(url),
                 false,
             )
         };
         let loading = tab.loading && self.tool.is_none();
-        let accent = palette(glass.over_dark).accent;
-        let zoomed = sidebar && tab.page.is_some() && !zoom::is_actual_size(tab.zoom);
+        let copied = self.copy_feedback == Some(CopyTarget::Address);
+        let zoomed = tab.page.is_some() && self.tool.is_none() && !zoom::is_actual_size(tab.zoom);
         field
             .cursor_text()
             .relative()
@@ -2373,37 +2286,63 @@ impl Browser {
                     .child(Icon::new(icon).size_3p5().opacity(0.6))
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
-                            .truncate()
+                            .flex()
                             .text_size(px(13.))
-                            .when(placeholder, |d| d.opacity(0.55))
-                            .child(text),
-                    )
-                    .when(sidebar, |content| {
-                        content
-                            .pr(px(4.))
-                            .child(div().flex_1())
-                            .when(zoomed, |content| {
-                                content.child(
-                                    div()
-                                        .id("zoom-level")
-                                        .flex_shrink_0()
-                                        .px_1()
-                                        .rounded(px(6.))
-                                        .cursor_pointer()
-                                        .text_size(px(11.5))
-                                        .opacity(0.7)
-                                        .hover(|s| s.opacity(1.))
-                                        .tooltip(placed(|| Tooltip::new("Actual size").action(&ActualSize, None)))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.zoom_by(None, cx);
-                                        }))
-                                        .child(format!("{}%", (tab.zoom * 100.).round())),
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .max_w_full()
+                                    .truncate()
+                                    .when(placeholder, |d| d.opacity(0.55))
+                                    .child(site),
+                            )
+                            .when(!rest.is_empty(), |line| {
+                                line.child(
+                                    div().flex_1().min_w_0().truncate().opacity(0.55).child(rest),
                                 )
-                            })
-                            .child(self.more_button(cx))
+                            }),
+                    )
+                    .when(copied, |content| {
+                        content.child(
+                            div()
+                                .id("address-copied")
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .text_size(px(11.5))
+                                .child(Icon::new(IconName::Check).size_3())
+                                .child("Copied")
+                                .with_animation(
+                                    ("copy-feedback", self.copy_epoch),
+                                    Animation::new(NORMAL).with_easing(ease_out_quint()),
+                                    |label, delta| label.opacity(0.7 * delta),
+                                ),
+                        )
+                    })
+                    .when(zoomed, |content| {
+                        content.child(
+                            div()
+                                .id("zoom-level")
+                                .role(Role::Button)
+                                .aria_label("Reset zoom to actual size")
+                                .flex_shrink_0()
+                                .px_1()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .text_size(px(11.5))
+                                .opacity(0.7)
+                                .hover(|s| s.opacity(1.))
+                                .tooltip(placed(|| Tooltip::new("Actual size").action(&ActualSize, None)))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.zoom_by(None, cx);
+                                }))
+                                .child(format!("{}%", (tab.zoom * 100.).round())),
+                        )
                     }),
             )
             .on_mouse_down(
@@ -2495,29 +2434,20 @@ impl Browser {
             .into_any_element()
     }
 
-    /// The suggestions, hung just below the address pill and as wide: the
-    /// pill's glass made solid, with a soft lift. It
-    /// eases in and out with a small drop, over the page's picture.
+    /// The suggestions, hung just below the address and exactly as wide. They
+    /// ease in and out with a small drop, over the page's picture.
     fn suggestion_list(
         &self,
         p: Palette,
         reveal: f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        // Over the tab rows a fade shows two texts at once, so in the sidebar
-        // it comes and goes like a menu.
-        let narrow = self.arrangement() == Arrangement::Sidebar;
-        let reveal = match narrow {
-            true if self.suggest.shown() => 1.,
-            true => 0.,
-            false => reveal,
-        };
         if reveal < 0.01 || self.suggest.rows.is_empty() {
             return None;
         }
         let anchor = self.address_bounds.get();
-        let (background, ink, over_dark) = self.toolbar_look(p);
-        let glass = Glass { over_dark, solid: None };
+        let (background, ink, over_dark) = (p.card, p.ink, self.dark);
+        let glass = Glass { over_dark };
         let terms = suggest::terms(&self.suggest.typed);
         let (wash, hover) = if over_dark {
             (white(0.11), white(0.06))
@@ -2529,7 +2459,7 @@ impl Browser {
             .rows
             .iter()
             .enumerate()
-            .map(|(index, row)| self.suggestion_row(index, row, &terms, narrow, wash, hover, cx));
+            .map(|(index, row)| self.suggestion_row(index, row, &terms, wash, hover, cx));
         let list = div()
             .id("suggestions")
             .occlude()
@@ -2556,7 +2486,6 @@ impl Browser {
         index: usize,
         row: &suggest::Row,
         terms: &[String],
-        narrow: bool,
         wash: Hsla,
         hover: Hsla,
         cx: &mut Context<Self>,
@@ -2592,45 +2521,20 @@ impl Browser {
         let matched = matches!(row.look, Look::Page | Look::Tab);
         let text = |text: &str| emphasized(text, if matched { terms } else { &[] });
         let to_tab = row.look == Look::Tab;
-        let two_lines = narrow && (to_tab || !row.detail.is_empty());
         div()
             .id(("suggestion", index))
-            .h(px(if two_lines { 44. } else { 34. }))
-            .when(narrow, |row| row.px_2())
-            .when(!narrow, |row| row.px_2p5())
+            .h(px(34.))
+            // Its icon and text under the field's.
+            .px(px(8.))
             .flex()
             .items_center()
-            .gap_2p5()
+            .gap(px(6.))
             .rounded(px(R_LIST - 4.))
             .cursor_pointer()
             .when(selected, |row| row.bg(wash))
             .when(!selected, |row| row.hover(move |style| style.bg(hover)))
             .child(icon)
-            .when(narrow, |line| {
-                line.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(div().truncate().line_height(px(17.)).child(text(&row.title)))
-                        .when(two_lines, |lines| {
-                            lines.child(
-                                div()
-                                    .truncate()
-                                    .line_height(px(15.))
-                                    .text_size(px(11.5))
-                                    .opacity(0.55)
-                                    .child(if to_tab {
-                                        "Switch to Tab".into_any_element()
-                                    } else {
-                                        text(&row.detail).into_any_element()
-                                    }),
-                            )
-                        }),
-                )
-            })
-            .when(!narrow, |line| line.child(
+            .child(
                 div()
                     .flex_1()
                     .min_w_0()
@@ -2655,8 +2559,8 @@ impl Browser {
                                 .child(text(&row.detail)),
                         )
                     }),
-            ))
-            .when(to_tab && !narrow, |line| {
+            )
+            .when(to_tab, |line| {
                 line.child(
                     div()
                         .flex_shrink_0()
@@ -2704,42 +2608,17 @@ fn emphasized(text: &str, terms: &[String]) -> StyledText {
 #[derive(Clone, Copy)]
 struct Glass {
     over_dark: bool,
-    /// Fields with text in them are this fill and ink instead of glass.
-    solid: Option<(u32, u32)>,
 }
 
 impl Glass {
     fn fill(self, lift: f32) -> Hsla {
-        if let Some((fill, _)) = self.solid {
-            return hsla(fill).opacity(lift);
-        }
         white(lift * if self.over_dark { 0.12 } else { 0.72 })
     }
 
-    /// The ink of text typed on the fill, when it isn't the toolbar's.
-    fn typed_ink(self) -> Option<Hsla> {
-        self.solid.map(|(_, ink)| rgb(ink).into())
-    }
-
-    /// The address field's fill: faint at rest, so it reads as a field,
-    /// rising to the full glass while editing.
+    /// The address field's fill: a step off the bar, so it reads as a field on
+    /// any page's color.
     fn field_fill(self, lift: f32) -> Hsla {
-        let rest = if self.over_dark { 0.06 } else { 0.55 };
-        let full = if self.over_dark { 0.12 } else { 0.72 };
-        if lift > 0.01
-            && let Some((fill, _)) = self.solid
-        {
-            return hsla(fill).opacity(lift);
-        }
-        white(rest + (full - rest) * lift)
-    }
-
-    fn field_edge(self, lift: f32) -> Hsla {
-        if self.over_dark {
-            white(0.04 + 0.10 * lift)
-        } else {
-            black(0.06 + 0.02 * lift)
-        }
+        if self.over_dark { white(0.07 + 0.02 * lift) } else { black(0.055 - 0.015 * lift) }
     }
 
     fn edge(self, lift: f32) -> Hsla {
@@ -3019,20 +2898,26 @@ fn panel_edge(dark: bool) -> Hsla {
 
 /// Host and port (or a local file's name) for the resting address field; the
 /// full URL appears on focus.
-fn address_label(url: &str) -> String {
+/// An address as the bar shows it: the site, and what follows it.
+fn address_parts(url: &str) -> (String, String) {
     if let Some(name) = model::file_name(url) {
-        return name;
+        return (name, String::new());
     }
-    url::Url::parse(url)
-        .ok()
-        .and_then(|parsed| {
-            let host = parsed.host_str()?.trim_start_matches("www.").to_string();
-            Some(match parsed.port() {
-                Some(port) => format!("{host}:{port}"),
-                None => host,
-            })
-        })
-        .unwrap_or_else(|| url.to_string())
+    let parts = url::Url::parse(url).ok().and_then(|parsed| {
+        let host = parsed.host_str()?.trim_start_matches("www.");
+        let site = match parsed.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        };
+        let rest = &parsed[url::Position::BeforePath..];
+        Some((site, if rest == "/" { String::new() } else { rest.to_string() }))
+    });
+    parts.unwrap_or_else(|| (url.to_string(), String::new()))
+}
+
+/// A toolbar button at the address bar's size.
+fn bar_control(button: Stateful<Div>) -> Stateful<Div> {
+    button.size(px(BAR_CONTROL)).rounded(px(R_CONTROL))
 }
 
 fn icon_button(id: &'static str, title: &str, icon: IconName, p: Palette) -> Stateful<Div> {
@@ -3264,7 +3149,7 @@ impl Browser {
             .child(
                 div()
                     .id("sidebar-titlebar")
-                    .h(px(CONTROL_ZONE))
+                    .h(px(HEAD))
                     .w_full()
                     .flex_shrink_0()
                     .on_mouse_down(MouseButton::Left, move_window),
@@ -3691,6 +3576,19 @@ mod tests {
         assert_eq!(monogram("Space 3"), "3");
         assert_eq!(monogram("  ✈ trips"), "T");
         assert_eq!(monogram("2024"), "2");
+    }
+
+    #[core::prelude::v1::test]
+    fn the_address_sets_the_site_apart_from_the_rest() {
+        let parts = |url| {
+            let (site, rest) = address_parts(url);
+            format!("{site}|{rest}")
+        };
+        assert_eq!(parts("https://www.example.com/"), "example.com|");
+        assert_eq!(parts("https://example.com/a/b?q=1#c"), "example.com|/a/b?q=1#c");
+        assert_eq!(parts("http://localhost:8080/x"), "localhost:8080|/x");
+        assert_eq!(parts("https://user:pass@example.com/x"), "example.com|/x");
+        assert_eq!(parts("about:blank"), "about:blank|");
     }
 
     #[core::prelude::v1::test]

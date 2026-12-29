@@ -1,8 +1,8 @@
-//! The window's two layouts, chosen per Space. In the sidebar layout the
-//! tabs, the address and navigation share one column and the page runs to
-//! the top of the window; in the top layout the tabs run along the top over a
-//! toolbar. The compact sidebar keeps the toolbar over the page (`Classic`):
-//! its column has no room for an address.
+//! The window's two layouts, chosen per Space: the tabs in a sidebar, or
+//! along the top. In both, navigation, the address and the page's own buttons
+//! are the first section of the page's card (see `crate::bar`). Beside the
+//! compact sidebar that section can hide, for the page to have the full
+//! height.
 //!
 //! Toggling moves the chrome in 340 ms. A live page can't follow that
 //! smoothly (each frame would relayout it), so it waits as a picture, as it
@@ -21,12 +21,12 @@ const COLLAPSE: Duration = Duration::from_millis(240);
 /// What the window draws, from the Space's layout and the sidebar setting.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Arrangement {
-    /// Tabs, address and navigation in the sidebar; no toolbar.
+    /// Tabs in the sidebar.
     Sidebar,
     /// The compact sidebar; the address waits in the page's card, out of
-    /// sight (see `crate::bar`).
+    /// sight, unless it's kept there (see `crate::bar`).
     Classic,
-    /// A tab strip over a toolbar; no sidebar.
+    /// A tab strip over the card; no sidebar.
     Top,
 }
 
@@ -75,11 +75,9 @@ impl Browser {
     }
 
     /// Whether the page should stand behind its picture: under the
-    /// suggestions, or while the chrome moves. In the sidebar layout the
-    /// suggestions stay inside the sidebar and leave the page alone.
+    /// suggestions, or while the chrome moves.
     pub(crate) fn covering(&self) -> bool {
-        self.moving.is_some()
-            || (self.suggest.open && self.arrangement() != Arrangement::Sidebar)
+        self.moving.is_some() || self.suggest.open
     }
 
     /// Puts this Space's tabs on top, or back in the sidebar.
