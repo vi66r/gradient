@@ -1059,6 +1059,8 @@ impl Page {
             if let Some(host) = self.host.borrow().as_ref() {
                 fade::set_backdrop(&host.0, color, true);
             }
+            use wry::WebViewExtMacOS;
+            fade::set_ground(&self.raw.webview(), color);
         }
         #[cfg(not(target_os = "macos"))]
         let _ = color;
@@ -2071,6 +2073,7 @@ fn attach_accessible_native_view(page: &Page) -> anyhow::Result<()> {
                     | NSAutoresizingMaskOptions::ViewHeightSizable,
             );
             fade::set_backdrop(&host, page.backdrop.get(), false);
+            fade::set_ground(&web, page.backdrop.get());
             *page.host.borrow_mut() = Some(NativeHost(host));
         }
         if let Some(host) = page.host.borrow().as_ref() {

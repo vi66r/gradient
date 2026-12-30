@@ -3,10 +3,11 @@
 //! are the first section of the page's card, in the page's own color (see
 //! `Browser::address_bar`).
 //!
-//! Toggling moves the chrome in 340 ms. A live page can't follow that
-//! smoothly (each frame would relayout it), so it waits as a picture, as it
-//! does under the address suggestions, and comes back at its new size once
-//! the move ends.
+//! Toggling moves the chrome in 340 ms, over a picture of the page like the
+//! one under the address suggestions; the page comes back at its new size once
+//! the move ends. Collapsing the sidebar only changes the page's width, and
+//! there the live page follows, wrapping as it goes; a heavy page wraps
+//! fewer times on the way.
 use crate::model::Layout;
 use crate::{Browser, suggest::Cover};
 use gpui::{Context, Window};
@@ -15,7 +16,7 @@ use std::time::Duration;
 /// How long the chrome takes to move between layouts.
 pub(crate) const MOVE: Duration = Duration::from_millis(340);
 /// How long the sidebar takes to collapse or expand.
-const COLLAPSE: Duration = Duration::from_millis(240);
+const COLLAPSE: Duration = Duration::from_millis(260);
 
 /// What the window draws, from the Space's layout and the sidebar setting.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -73,9 +74,14 @@ impl Browser {
     }
 
     /// Whether the page should stand behind its picture: under the
-    /// suggestions, or while the chrome moves.
+    /// suggestions, or while the layout changes.
     pub(crate) fn covering(&self) -> bool {
-        self.moving.is_some() || self.suggest.open
+        self.suggest.open || self.moving.is_some() && !self.collapsing()
+    }
+
+    /// Whether the sidebar is on its way between rows and icons.
+    pub(crate) fn collapsing(&self) -> bool {
+        matches!(self.moving, Some(Move::Running(Change::Compact(_))))
     }
 
     /// Puts this Space's tabs on top, or back in the sidebar.
@@ -96,8 +102,8 @@ impl Browser {
         self.move_chrome(Change::Compact(!self.settings.compact_sidebar), window, cx);
     }
 
-    /// Moves the chrome over a picture of the page, so the page relayouts
-    /// once, at the end, instead of on every frame.
+    /// Moves the chrome: beside the live page when the sidebar collapses or
+    /// expands, else over a picture of it, so it relayouts once at the end.
     fn move_chrome(&mut self, target: Change, window: &mut Window, cx: &mut Context<Self>) {
         match self.moving {
             // Pressed twice before it began.
@@ -112,7 +118,7 @@ impl Browser {
         }
         let tab = &self.tabs[self.active];
         let live = self.tool.is_none() && tab.page.is_some();
-        if !live || cx.reduce_motion() {
+        if !live || cx.reduce_motion() || matches!(target, Change::Compact(_)) {
             self.apply_change(target, cx);
             return;
         }
@@ -166,7 +172,8 @@ impl Browser {
             timer(target.duration().as_millis() as u64 + 20).await;
             let _ = this.update(cx, |this, cx| {
                 if this.move_epoch == epoch {
-                    this.moving = Some(Move::Settling);
+                    // A page that came along is already there.
+                    this.moving = (!this.collapsing()).then_some(Move::Settling);
                     cx.notify();
                 }
             });

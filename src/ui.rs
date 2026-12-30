@@ -5,6 +5,7 @@ use crate::layout::Arrangement;
 mod tools;
 
 use gpui::assets::IconName;
+use gpui::base::animation::cubic_bezier;
 use gpui::base::motion::{self, Transition};
 use gpui::component::{
     ActiveTheme, Icon, Theme,
@@ -157,6 +158,11 @@ impl Browser {
     /// How chrome follows a change: the layout toggle's move, else `base`.
     fn chrome_motion(&self, base: Duration) -> Transition {
         match self.moving {
+            // The live page wraps along with this one, so it spreads the
+            // distance out: a third of it in the first frame would be a jolt.
+            Some(crate::layout::Move::Running(change @ crate::layout::Change::Compact(_))) => {
+                Transition::new(change.duration()).ease(cubic_bezier(0.3, 0.1, 0.25, 1.))
+            }
             Some(crate::layout::Move::Running(change)) => {
                 Transition::new(change.duration()).ease(ease_out_quint())
             }
@@ -177,6 +183,9 @@ impl Browser {
             window,
             cx,
         );
+        // In whole device pixels, for the page beside it to stay sharp.
+        let scale = window.scale_factor();
+        let width = (width * scale).round() / scale;
         SIDEBAR_WIDTH.with(|now| now.set(width));
         if width < 0.5 {
             return div().into_any_element();
@@ -187,11 +196,7 @@ impl Browser {
             .h_full()
             .flex_shrink_0()
             .overflow_hidden();
-        let collapsing = matches!(
-            self.moving,
-            Some(crate::layout::Move::Running(crate::layout::Change::Compact(_)))
-        );
-        if !collapsing {
+        if !self.collapsing() {
             // At rest, or on its way to and from tabs on top, when it fades
             // as it narrows.
             return column

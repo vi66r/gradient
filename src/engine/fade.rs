@@ -2,6 +2,7 @@
 //! shell can't paint over the page itself:
 //! - `set_backdrop` paints the page's host in the page's own color, which
 //!   shows while WebKit has nothing to draw.
+//! - `set_ground` has WebKit use that color where a resized page hasn't drawn.
 //! - `fade_in` brings a newly committed page up from transparent.
 use objc2::{
     msg_send,
@@ -54,6 +55,20 @@ pub fn set_backdrop(backdrop: &NSView, color: u32, animated: bool) {
             let _: () = msg_send![layer, addAnimation: animation, forKey: &*key];
         }
     }
+}
+
+/// The color WebKit puts under `view`'s page (`0xRRGGBB`). While the view
+/// grows, it shows where the page hasn't laid out yet; WebKit's own is white,
+/// or dark grey in dark mode, whatever the page. The page itself is unchanged.
+pub fn set_ground(view: &NSView, color: u32) {
+    let setter = objc2::sel!(_setBackgroundColor:);
+    let supported: bool = unsafe { msg_send![view, respondsToSelector: setter] };
+    if !supported {
+        return;
+    }
+    let channel = |shift: u32| f64::from((color >> shift) & 0xff) / 255.;
+    let color = NSColor::colorWithSRGBRed_green_blue_alpha(channel(16), channel(8), channel(0), 1.);
+    let _: () = unsafe { msg_send![view, _setBackgroundColor: &*color] };
 }
 
 /// A new document committed: hide `view` until WebKit presents it, so it
