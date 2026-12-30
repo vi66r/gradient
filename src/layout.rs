@@ -1,8 +1,7 @@
 //! The window's two layouts, chosen per Space: the tabs in a sidebar, or
 //! along the top. In both, navigation, the address and the page's own buttons
-//! are the first section of the page's card (see `crate::bar`). Beside the
-//! compact sidebar that section can hide, for the page to have the full
-//! height.
+//! are the first section of the page's card, in the page's own color (see
+//! `Browser::address_bar`).
 //!
 //! Toggling moves the chrome in 340 ms. A live page can't follow that
 //! smoothly (each frame would relayout it), so it waits as a picture, as it
@@ -23,8 +22,7 @@ const COLLAPSE: Duration = Duration::from_millis(240);
 pub(crate) enum Arrangement {
     /// Tabs in the sidebar.
     Sidebar,
-    /// The compact sidebar; the address waits in the page's card, out of
-    /// sight, unless it's kept there (see `crate::bar`).
+    /// The compact sidebar: tabs as icons.
     Classic,
     /// A tab strip over the card; no sidebar.
     Top,
@@ -153,10 +151,6 @@ impl Browser {
             Change::Layout(layout) => self.spaces[self.space].layout = layout,
             Change::Compact(compact) => {
                 self.settings.compact_sidebar = compact;
-                if compact {
-                    // Where the address went.
-                    self.peek_bar(cx);
-                }
                 if let Err(error) = self.settings.save(self.store.dir()) {
                     self.notice = Some(format!("Setting not saved: {error}"));
                 }

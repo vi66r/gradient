@@ -23,7 +23,7 @@ const GLIDE: f64 = 0.32;
 /// card's.
 fn card_frame(window: &Window) -> [f32; 4] {
     let main = window.bounds();
-    let top = ui::card_top() + ui::bar_slide() - STRIP;
+    let top = ui::page_top() - STRIP;
     let inset = ui::card_inset();
     [
         f32::from(main.origin.x) + ui::sidebar_width(),
@@ -629,13 +629,8 @@ impl Render for AppWindow {
             return div().into_any_element();
         };
         let ground = ui::page_color(look.tint, look.dark);
-        let light_ground = ui::luminance(ground) > 0.4;
-        let ink = if light_ground { 0x1d1d1f } else { 0xf5f5f7 };
-        let wash = if light_ground {
-            0x0000_0014
-        } else {
-            0xffff_ff1f
-        };
+        let crate::ground::Ground { ink, over_dark, .. } = crate::ground::Ground::on(ground);
+        let wash = if over_dark { 0xffff_ff1f } else { 0x0000_0014 };
         window.set_window_title(&look.title);
         let (page, error) = (look.page, look.error);
         let button = |name: &'static str, icon: Icon| {

@@ -11,7 +11,7 @@ use crate::{
     FindNext, FindPrevious, FocusAddress, Forward, Inspect, NewPrivateTab, NewSpace, NewTab,
     NewFolder, NextSpace, NextTab, OpenFile, PopIn, PopOut, PreviousSpace, PreviousTab, Print, Quit, Reload,
     RenameSpace, ReopenTab, RequestLab, ShowHistory, ShowSettings, SitePermissions, TabCommand,
-    TabMenu, ToggleAgent, ToggleKeepBar, ToggleLayout, ToggleSidebar, ZoomIn, ZoomOut, model, spaces,
+    TabMenu, ToggleAgent, ToggleLayout, ToggleSidebar, ZoomIn, ZoomOut, model, spaces,
 };
 use gpui::component::input;
 use gpui::{Action, Context, Menu, MenuItem, OsAction, SystemMenuType, Window, actions};
@@ -41,7 +41,6 @@ pub(crate) struct MenuState {
     spaces: Vec<String>,
     space: usize,
     compact: bool,
-    keep_bar: bool,
     top: bool,
     /// Whether this build updates itself; see `updates.rs`.
     updates: bool,
@@ -98,7 +97,6 @@ impl Browser {
             spaces: self.spaces.iter().map(|space| space.name.clone()).collect(),
             space: self.space,
             compact: self.settings.compact_sidebar,
-            keep_bar: self.settings.keep_address_bar,
             top: self.current_space().layout == model::Layout::Top,
             updates: crate::updates::available(),
         }
@@ -254,8 +252,6 @@ pub(crate) fn menus(state: &MenuState) -> Vec<Menu> {
                 },
                 ToggleSidebar,
             ),
-            MenuItem::action("Keep Address Bar When Collapsed", ToggleKeepBar)
-                .checked(state.keep_bar),
             MenuItem::separator(),
             MenuItem::action("Reload Page", Reload),
             MenuItem::separator(),
@@ -304,7 +300,6 @@ mod tests {
             spaces: vec!["Personal".into(), "Work".into()],
             space: 1,
             compact: false,
-            keep_bar: false,
             top: false,
             updates: false,
         }

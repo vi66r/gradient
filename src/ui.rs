@@ -1,4 +1,5 @@
 use crate::*;
+use crate::ground::Ground;
 use crate::layout::Arrangement;
 
 mod tools;
@@ -19,7 +20,7 @@ pub(crate) struct Palette {
     card: u32,
     field: u32,
     line: u32,
-    ink: u32,
+    pub(crate) ink: u32,
     /// Unselected tabs' titles: a step under ink, so the list reads without
     /// competing with the selection.
     title: u32,
@@ -98,15 +99,9 @@ pub(crate) fn traffic_lights() -> Point<Pixels> {
     point(px(16.), px(16. + (HEAD - CONTROL_ZONE) * (1. - strip)))
 }
 
-thread_local! {
-    /// How much of the card's top the address bar takes, as last drawn (see
-    /// `crate::bar`).
-    static BAR_SLIDE: std::cell::Cell<f32> = const { std::cell::Cell::new(0.) };
-}
-
-/// How much of the card's top the address bar takes now.
-pub(crate) fn bar_slide() -> f32 {
-    BAR_SLIDE.with(|slide| slide.get())
+/// Where the page starts in the window now: under its address bar.
+pub(crate) fn page_top() -> f32 {
+    card_top() + CONTROL_ZONE
 }
 
 /// The margin around the card beside the sidebar: the same on top, right
@@ -149,8 +144,6 @@ const FIND_BAR: f32 = 264.;
 /// The suggestions list's radius: the pill's curve, a step tighter.
 const R_LIST: f32 = 14.;
 const FAST: Duration = Duration::from_millis(140);
-/// The page sliding off its address bar and back.
-const SLIDE: Duration = Duration::from_millis(240);
 pub(crate) const NORMAL: Duration = Duration::from_millis(200);
 
 mod layouts;
@@ -1323,36 +1316,7 @@ impl Render for Browser {
         if !self.covering() && reveal < 0.01 {
             self.uncover(window, cx);
         }
-        // The page slides off its address bar, or back over it.
-        let bar = self.bar_wanted(window, cx);
-        let slide = motion::transition(
-            format!("bar-{}", self.layout_epoch),
-            if bar { CONTROL_ZONE } else { 0. },
-            Transition::new(SLIDE).ease(ease_out_quint()),
-            window,
-            cx,
-        );
-        // In whole device pixels, as layout places the page: what's on screen
-        // and what slid out of sight then add up to the same page every frame.
-        let scale = window.scale_factor();
-        let slide = (slide * scale).round() / scale;
-        BAR_SLIDE.with(|now| now.set(slide));
         let live = self.tool.is_none() && self.tabs[self.active].page.is_some();
-        engine::set_top_edge(
-            window,
-            (live && !self.bar_fixed()).then(|| engine::TopEdge {
-                left: sidebar_width(),
-                right: f32::from(window.viewport_size().width),
-                edge: card_top() + 3.,
-                bar: card_top() + CONTROL_ZONE + 8.,
-            }),
-        );
-        if let Some(page) = self.tabs[self.active].page.as_ref() {
-            // Below a bar that stays, the page is laid out in what's left, once
-            // the bar has arrived.
-            let settled = self.bar_fixed() && slide >= CONTROL_ZONE;
-            page.slide(slide, if settled { 0. } else { slide });
-        }
         let tool_view = self.tool.map(|tool| -> (AnyElement, SharedString) {
             match tool {
                 Tool::Lab => (self.request_lab(cx), "lab".into()),
@@ -1417,12 +1381,12 @@ impl Render for Browser {
             .flex_1()
             .min_h_0()
             // What shows in the instant the page trails the bar above it.
-            .when(live && slide > 0., |body| {
+            .when(live, |body| {
                 let foot = px(card_radius() - 1.);
                 body.bg(rgb(self.bar_ground(p))).rounded_bl(foot).rounded_br(foot)
             })
             .child(content);
-        let bar = (bar || slide > 0.).then(|| self.address_bar(p, slide, window, cx));
+        let bar = self.address_bar(p, window, cx);
         // Native pages draw above GPUI and can't fade; shell-drawn content can.
         let body = if self.tool.is_none() && tab.page.is_some() {
             body.into_any_element()
@@ -1436,16 +1400,21 @@ impl Render for Browser {
         };
         // Text fields take their ink from the theme. While one in the address
         // bar is in use it's the ink that reads on the page's color there.
-        let on_page = self.address_focused(window, cx) || self.finding.is_some();
-        let dark = if on_page { luminance(self.bar_ground(p)) <= 0.4 } else { self.dark };
-        let ink = palette(dark);
-        let caret = hsla(ink.ink);
-        if cx.theme().caret != caret || cx.theme().foreground != caret {
+        let in_bar = self.address_focused(window, cx) || self.finding.is_some();
+        let (ink, muted, accent) = if in_bar {
+            let ground = Ground::on(self.bar_ground(p));
+            let muted = hsla(ground.ink).opacity(ground.quiet(0.55));
+            (hsla(ground.ink), muted, palette(ground.over_dark).accent)
+        } else {
+            (hsla(p.ink), hsla(p.muted), p.accent)
+        };
+        let theme = cx.theme();
+        if (theme.caret, theme.foreground, theme.muted_foreground) != (ink, ink, muted) {
             let theme = Theme::global_mut(cx);
-            theme.caret = caret;
-            theme.foreground = caret;
-            theme.muted_foreground = hsla(ink.muted);
-            theme.selection = hsla(ink.accent).opacity(0.32);
+            theme.caret = ink;
+            theme.foreground = ink;
+            theme.muted_foreground = muted;
+            theme.selection = hsla(accent).opacity(0.32);
         }
         let full_width = self.arrangement() == Arrangement::Top;
         // Clear of the window's right and bottom edges beside the sidebar.
@@ -1459,7 +1428,6 @@ impl Render for Browser {
         CARD_INSET.with(|now| now.set(inset));
         let floating = inset > 0.5;
         engine::set_card_corners(engine::CardCorners {
-            top: true,
             bottom_left: !full_width,
             bottom_right: floating,
         });
@@ -1592,7 +1560,6 @@ impl Render for Browser {
             .on_action(cx.listener(|this, _: &ClearHistory, w, cx| this.clear_history(w, cx)))
             .on_action(cx.listener(|this, _: &PopOut, w, cx| this.pop_out(this.active, w, cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, w, cx| this.toggle_sidebar(w, cx)))
-            .on_action(cx.listener(|this, _: &ToggleKeepBar, _, cx| this.toggle_keep_bar(cx)))
             .on_action(cx.listener(|this, _: &ToggleLayout, w, cx| this.toggle_layout(w, cx)))
             .on_action(cx.listener(|_, _: &menu_bar::About, _, _| crate::engine::show_about()))
             .on_action(cx.listener(|_, _: &menu_bar::CheckForUpdates, _, _| crate::updates::check()))
@@ -1638,7 +1605,7 @@ impl Render for Browser {
                             .border_t_1()
                             .border_color(panel_edge(self.dark))
                             .shadow(panel_shadow(self.dark))
-                            .children(bar)
+                            .child(bar)
                             .child(body)
                             .children(self.suggestion_list(p, reveal, cx))
                             .when_some(self.notice.clone(), |d, message| {
@@ -1818,12 +1785,11 @@ impl Browser {
         }
     }
 
-    /// The address bar at the card's top, as much of it as the page has slid
-    /// off: it keeps still, and the page uncovers it.
+    /// The address bar: the card's first section, in the page's own color. The
+    /// page is laid out below it.
     fn address_bar(
         &self,
         p: Palette,
-        slide: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1837,31 +1803,28 @@ impl Browser {
         );
         div()
             .id("address-bar")
-            .h(px(slide))
+            .h(px(CONTROL_ZONE))
             .flex_shrink_0()
             .overflow_hidden()
             .rounded_tl(px(card_radius() - 1.))
             .rounded_tr(px(card_radius() - 1.))
             .bg(Hsla::from(shade))
-            .child(self.bar_controls(ground, window, cx))
+            .child(self.bar_controls(Ground::on(ground), window, cx))
             .into_any_element()
     }
 
     /// What's in the address bar: navigation, the address across the width
-    /// that's left, and the page's own buttons, in ink that reads on `ground`
-    /// (the page's color). Empty space drags the window (double-click zooms);
+    /// that's left, and the page's own buttons, in ink that reads on `ground`,
+    /// the page's color. Empty space drags the window (double-click zooms);
     /// controls keep their clicks to themselves.
     fn bar_controls(
         &self,
-        ground: u32,
+        ground: Ground,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let tab = &self.tabs[self.active];
-        let over_dark = luminance(ground) <= 0.4;
-        let glass = Glass { over_dark };
-        // Colors that mean something, in the shade that reads on this ground.
-        let p = palette(over_dark);
+        let over_dark = ground.over_dark;
         // Hover washes that work on any page's color.
         let wash = if over_dark { 0xffffff1f } else { 0x0000000f };
         let addressed = tab.saved.url != START && self.tool.is_none();
@@ -1874,17 +1837,17 @@ impl Browser {
             .flex()
             .items_center()
             .gap(px(2.))
-            .text_color(rgb(p.ink))
+            .text_color(rgb(ground.ink))
             .children(self.nav_buttons(wash, cx))
-            .child(self.address(glass, window, cx))
+            .child(self.address(ground, window, cx))
             .children(
-                self.find_bar(glass, wash, window, cx)
+                self.find_bar(ground, wash, window, cx)
                     .map(|bar| div().mr_1().child(bar)),
             )
             .when(self.tool.is_none(), |bar| {
-                bar.children(self.extension_buttons(wash, p.ink, ground, cx))
+                bar.children(self.extension_buttons(wash, ground.ink, ground.color, cx))
             })
-            .when(addressed, |bar| bar.child(self.share_button(p, over_dark, wash, cx)))
+            .when(addressed, |bar| bar.child(self.share_button(ground, wash, cx)))
             .child(self.more_button(wash, cx))
             // Where the bar ends and the page begins.
             .child(
@@ -1901,7 +1864,7 @@ impl Browser {
 
     /// Sharing the tab with agents, beside the page it shares: a button, and
     /// a labeled chip in the agents' color while it's on.
-    fn share_button(&self, p: Palette, dark: bool, wash: u32, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn share_button(&self, ground: Ground, wash: u32, cx: &mut Context<Self>) -> Stateful<Div> {
         let access = self.agent_access(&self.tabs[self.active]);
         let trusted = access.as_ref().is_some_and(|a| a.trusted());
         let (label, tip) = match &access {
@@ -1912,7 +1875,15 @@ impl Browser {
             Some(_) => (Some("Shared"), "Agents can see this tab. Click to stop sharing."),
             None => (None, "Share this tab with agents"),
         };
-        let ink = agent_color(p, dark, trusted);
+        // The agents' color, in the shade for this ground; on a chip of the
+        // card's color where the page's would drown it.
+        let p = palette(ground.over_dark);
+        let ink = agent_color(p, ground.over_dark, trusted);
+        let clear = ground.shows_text(ink);
+        let fill = move |alpha: u32| match clear {
+            true => rgba((ink << 8) | alpha),
+            false => rgba((p.card << 8) | 0xff),
+        };
         div()
             .id("agent-access")
             .role(Role::Button)
@@ -1932,11 +1903,11 @@ impl Browser {
                 if access.is_some() {
                     chip.pl(px(9.))
                         .pr(px(11.))
-                        .bg(rgba((ink << 8) | 0x24))
+                        .bg(fill(0x24))
                         .text_color(rgb(ink))
-                        .hover(move |s| s.bg(rgba((ink << 8) | 0x38)))
+                        .hover(move |s| s.bg(fill(0x38)))
                 } else {
-                    chip.w(px(BAR_CONTROL)).opacity(0.72).hover(move |s| s.bg(rgba(wash)).opacity(1.))
+                    chip.w(px(BAR_CONTROL)).opacity(crate::ground::ICON).hover(move |s| s.bg(rgba(wash)).opacity(1.))
                 }
             })
             .active(|s| s.opacity(0.55))
@@ -2048,7 +2019,7 @@ impl Browser {
     /// they never reflow mid-motion. Enter and ⇧Enter step through matches.
     fn find_bar(
         &self,
-        glass: Glass,
+        ground: Ground,
         wash: u32,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2064,6 +2035,7 @@ impl Browser {
         if reveal < 0.01 {
             return None;
         }
+        let glass = Glass { over_dark: ground.over_dark };
         let query = self.find.read(cx).value();
         let label = (!query.is_empty())
             .then(|| self.find_matches.map(find_label))
@@ -2079,7 +2051,7 @@ impl Browser {
                 .h(px(BAR_CONTROL))
                 .overflow_hidden()
                 .rounded(px(R_CONTROL))
-                .bg(glass.fill(reveal))
+                .bg(field_fill(ground))
                 .border_1()
                 .border_color(glass.edge(reveal))
                 .shadow(glass.shadow(reveal))
@@ -2109,7 +2081,7 @@ impl Browser {
                                 .flex_shrink_0()
                                 .pr_1()
                                 .text_size(px(11.))
-                                .opacity(0.6)
+                                .opacity(ground.quiet(0.6))
                                 .whitespace_nowrap()
                                 .child(label)
                         }))
@@ -2137,10 +2109,12 @@ impl Browser {
     /// and the rest of the address quieter. Editing rings the same field in
     /// place, and both states share one layout so nothing jumps. Dragging the
     /// resting address moves the window, since it covers most of the bar.
-    fn address(&self, glass: Glass, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn address(&self, ground: Ground, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let tab = &self.tabs[self.active];
         let editing = self.address.read(cx).focus_handle(cx).is_focused(window);
-        let accent = palette(glass.over_dark).accent;
+        let accent = palette(ground.over_dark).accent;
+        let accent = if ground.shows_line(accent) { accent } else { ground.ink };
+        let quiet = ground.quiet(0.55);
         let lift = motion::transition(
             "address-lift",
             if editing { 1. } else { 0. },
@@ -2158,7 +2132,7 @@ impl Browser {
             .items_center()
             .border_1()
             .rounded(px(R_CONTROL))
-            .bg(glass.field_fill(lift))
+            .bg(field_fill(ground))
             .border_color(hsla(accent).opacity(lift))
             .relative()
             // The focus ring's outer band. A shadow would show through the
@@ -2295,12 +2269,12 @@ impl Browser {
                                     .flex_shrink_0()
                                     .max_w_full()
                                     .truncate()
-                                    .when(placeholder, |d| d.opacity(0.55))
+                                    .when(placeholder, |d| d.opacity(quiet))
                                     .child(site),
                             )
                             .when(!rest.is_empty(), |line| {
                                 line.child(
-                                    div().flex_1().min_w_0().truncate().opacity(0.55).child(rest),
+                                    div().flex_1().min_w_0().truncate().opacity(quiet).child(rest),
                                 )
                             }),
                     )
@@ -2318,7 +2292,7 @@ impl Browser {
                                 .with_animation(
                                     ("copy-feedback", self.copy_epoch),
                                     Animation::new(NORMAL).with_easing(ease_out_quint()),
-                                    |label, delta| label.opacity(0.7 * delta),
+                                    move |label, delta| label.opacity(quiet.max(0.7) * delta),
                                 ),
                         )
                     })
@@ -2333,7 +2307,7 @@ impl Browser {
                                 .rounded(px(6.))
                                 .cursor_pointer()
                                 .text_size(px(11.5))
-                                .opacity(0.7)
+                                .opacity(quiet.max(0.7))
                                 .hover(|s| s.opacity(1.))
                                 .tooltip(placed(|| Tooltip::new("Actual size").action(&ActualSize, None)))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2379,7 +2353,7 @@ impl Browser {
 
 impl Browser {
     /// The page's picture while the suggestions cover it (`suggest::Cover`),
-    /// with the card's rounded corners, as the live page has. A faint veil sets the list above it. Clicking
+    /// with the card's bottom corners, as the live page has. A faint veil sets the list above it. Clicking
     /// it puts the list away and hands focus back to the page.
     fn page_picture(
         &self,
@@ -2388,8 +2362,6 @@ impl Browser {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let radius = px(card_radius() - 1.);
-        // Square where it meets the address bar, as the live page is.
-        let top = if bar_slide() < card_radius() { radius } else { px(0.) };
         let veil = if self.dark { 0.14 } else { 0.035 };
         // Where the picture doesn't reach (the card grew during a layout
         // move), the page's own color carries on.
@@ -2400,12 +2372,10 @@ impl Browser {
             .relative()
             .overflow_hidden()
             .bg(rgb(ground))
-            .rounded_tl(top)
-            .rounded_tr(top)
             .rounded_bl(radius)
             .when(card_inset() > 0.5, |d| d.rounded_br(radius))
             .children(image.map(|image| {
-                let picture = img(image).rounded_tl(top).rounded_tr(top).rounded_bl(radius);
+                let picture = img(image).rounded_bl(radius);
                 let picture = if card_inset() > 0.5 { picture.rounded_br(radius) } else { picture };
                 // At the page's own size, from the top left, so it doesn't
                 // stretch while the card changes size during a layout move.
@@ -2418,8 +2388,6 @@ impl Browser {
                 div()
                     .absolute()
                     .size_full()
-                    .rounded_tl(top)
-                    .rounded_tr(top)
                     .rounded_bl(radius)
                     .when(card_inset() > 0.5, |d| d.rounded_br(radius))
                     .bg(black(veil * reveal)),
@@ -2611,16 +2579,6 @@ struct Glass {
 }
 
 impl Glass {
-    fn fill(self, lift: f32) -> Hsla {
-        white(lift * if self.over_dark { 0.12 } else { 0.72 })
-    }
-
-    /// The address field's fill: a step off the bar, so it reads as a field on
-    /// any page's color.
-    fn field_fill(self, lift: f32) -> Hsla {
-        if self.over_dark { white(0.07 + 0.02 * lift) } else { black(0.055 - 0.015 * lift) }
-    }
-
     fn edge(self, lift: f32) -> Hsla {
         if self.over_dark {
             white(0.14 * lift)
@@ -2660,6 +2618,12 @@ impl Glass {
         };
         vec![layer(0.22, 1., 2.), layer(0.26, 4., 12.)]
     }
+}
+
+/// A field's fill in the address bar (see `Ground::field`).
+fn field_fill(ground: Ground) -> Hsla {
+    let (color, alpha) = ground.field();
+    hsla(color).opacity(alpha)
 }
 
 fn white(alpha: f32) -> Hsla {
@@ -2723,7 +2687,7 @@ fn toolbar_command(
             if enabled {
                 button
                     .cursor_pointer()
-                    .opacity(0.72)
+                    .opacity(crate::ground::ICON)
                     .hover(move |s| s.bg(rgba(wash)).opacity(1.))
                     .active(|s| s.opacity(0.55))
             } else {
@@ -2762,7 +2726,7 @@ fn toolbar_control(
         .justify_center()
         .rounded(px(R_BUTTON))
         .cursor_pointer()
-        .opacity(0.72)
+        .opacity(crate::ground::ICON)
         .hover(move |s| s.bg(rgba(wash)).opacity(1.))
         .active(|s| s.opacity(0.55))
         .tooltip(placed(move || Tooltip::new(tip.clone())))
@@ -3520,18 +3484,19 @@ impl Render for Placed {
         );
         let tip = div().absolute().whitespace_nowrap().child(self.tip.clone());
         let sidebar = sidebar_width();
+        // Where the controls' rows end, and the first starts: the strip's or
+        // the address bar's, or in the sidebar its head.
         let (chrome, first) = if x < sidebar {
-            (CONTROL_ZONE, 0.)
-        } else if bar_slide() > 0. {
-            // The address bar's row starts where the card does.
-            (card_top() + bar_slide(), card_top())
+            (HEAD, HEAD - CONTROL_ZONE)
+        } else if card_top() < CONTROL_ZONE {
+            (page_top(), card_top())
         } else {
-            (card_top(), 0.)
+            (page_top(), 0.)
         };
         let tip = if y < chrome {
             // Toolbar rows (and the sidebar's head row): beside the
             // pointer, past the button it's on, centred on its row.
-            let row = ((y - first) / CONTROL_ZONE).floor();
+            let row = ((y - first) / CONTROL_ZONE).floor().max(0.);
             let middle = first + row * CONTROL_ZONE + CONTROL_ZONE / 2. - y;
             let tip = tip.top(px(middle - 30.)).h(px(60.)).flex().items_center();
             if x > width / 2. {
