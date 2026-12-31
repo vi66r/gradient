@@ -18,19 +18,21 @@ const STRIP: f32 = 28.;
 /// How long an app window takes to glide out of the card or back onto it.
 const GLIDE: f64 = 0.32;
 
-/// The browser window's card on screen, with room above it for an app
-/// window's strip: where an app window sits so its page lines up with the
-/// card's.
-fn card_frame(window: &Window) -> [f32; 4] {
-    let main = window.bounds();
-    let top = ui::page_top() - STRIP;
-    let inset = ui::card_inset();
-    [
-        f32::from(main.origin.x) + ui::sidebar_width(),
-        f32::from(main.origin.y) + top,
-        f32::from(main.size.width) - ui::sidebar_width() - inset,
-        f32::from(main.size.height) - top - inset,
-    ]
+impl Browser {
+    /// The browser window's card on screen, with room above it for an app
+    /// window's strip: where an app window sits so its page lines up with the
+    /// card's.
+    fn card_frame(&self, window: &Window) -> [f32; 4] {
+        let main = window.bounds();
+        let [sidebar, top, inset, _] = self.chrome.get();
+        let top = top - STRIP;
+        [
+            f32::from(main.origin.x) + sidebar,
+            f32::from(main.origin.y) + top,
+            f32::from(main.size.width) - sidebar - inset,
+            f32::from(main.size.height) - top - inset,
+        ]
+    }
 }
 
 fn bounds_of([x, y, width, height]: [f32; 4]) -> Bounds<Pixels> {
@@ -121,13 +123,14 @@ impl Browser {
         if tab.saved.url == START {
             return;
         }
-        if self.finding == Some(tab.id) {
+        let id = tab.id;
+        if self.finding == Some(id) {
             self.end_find();
         }
         // The window opens right over the card, its strip just above, so
         // the page doesn't move; then it glides out to a spot of its own,
         // a little smaller.
-        let card = card_frame(window);
+        let card = self.card_frame(window);
         let [x, y, width, height] = card;
         let (smaller_width, smaller_height) = ((width * 0.88).max(480.), (height * 0.88).max(360.));
         let away = [
@@ -146,12 +149,13 @@ impl Browser {
             above: index.checked_sub(1).map(|above| self.tabs[above].id),
             index,
         };
+        crate::folders::bequeath(&mut self.tabs, &[id]);
         let tab = self.tabs.remove(index);
         if self.tabs.is_empty() {
             self.new_tab(START.into(), false, window, cx);
         } else if index == self.active {
-            let (opener, folder) = (tab.opener, tab.saved.folder);
-            let next = crate::folders::after_closing(&self.tabs, index, opener, folder, None);
+            let (parent, folder) = (tab.parent, tab.saved.folder);
+            let next = crate::folders::after_closing(&self.tabs, index, parent, folder, None);
             self.activate(next, window, cx);
         } else if index < self.active {
             self.active -= 1;
@@ -236,7 +240,7 @@ impl Browser {
         cx: &mut Context<Self>,
     ) {
         let events = self.events.clone();
-        let (context, ids, zooms, dark) = (&mut self.context, &self.ids, &self.zooms, self.dark);
+        let (context, ids, zooms, dark) = (&mut self.context, &self.ids, &self.shared.zooms, self.dark);
         let Some(app) = self.apps.iter_mut().find(|app| app.tab.id == id) else {
             remove_window(handle, cx);
             return;
@@ -272,7 +276,7 @@ impl Browser {
                     page.adopt(app_window, false);
                     page.set_backdrop(ui::page_color(tab.tint, dark));
                     tab.zoom =
-                        zoom::site(&tab.saved.url).map_or(1., |site| zooms.get(&site, false));
+                        zoom::site(&tab.saved.url).map_or(1., |site| zooms.borrow().get(&site, false));
                     if !zoom::is_actual_size(tab.zoom) {
                         page.set_zoom(tab.zoom);
                     }
@@ -315,8 +319,8 @@ impl Browser {
             None => 0,
         });
         let id = tab.id;
-        let position = position.min(self.tabs.len());
-        self.tabs.insert(position, tab);
+        let (position, parent) = crate::folders::way_back(&self.tabs, position, tab.parent);
+        self.tabs.insert(position, Tab { parent, ..tab });
         if let Some(page) = &self.tabs[position].page {
             page.adopt(window, true);
         }
@@ -340,7 +344,7 @@ impl Browser {
             return;
         }
         app.returning = true;
-        let to = bounds_of(card_frame(window));
+        let to = bounds_of(self.card_frame(window));
         // The return button is in that window, which is busy with the click.
         cx.defer(move |cx| {
             let _ = handle.update(cx, |_, app_window, _| {
@@ -381,13 +385,28 @@ impl Browser {
         remove_window(app.window, cx);
         // ⇧⌘T brings it back, as a tab.
         if saved.url != START {
-            self.closed.push(crate::folders::Closed {
-                saved,
-                index: crate::folders::loose_start(&self.tabs),
-            });
+            let index = crate::folders::loose_start(&self.tabs);
+            self.remember_closed(crate::folders::Closed { saved, index, parent: None });
         }
         self.save();
         cx.notify();
+    }
+
+    /// Takes over the app windows of a browser window that closed.
+    pub(crate) fn adopt_apps(
+        &mut self,
+        apps: Vec<AppPage>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (browser, main) = (cx.weak_entity(), window.window_handle());
+        for app in apps {
+            if let Some(handle) = app.window {
+                let browser = browser.clone();
+                let _ = handle.update(cx, |view, _, _| (view.browser, view.main) = (browser, main));
+            }
+            self.apps.push(app);
+        }
     }
 
     /// Closes every app window of a Space being deleted.
@@ -574,7 +593,6 @@ impl AppWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let weak = browser.downgrade();
         cx.observe_window_bounds(window, move |this, window, cx| {
             let bounds = window.bounds();
             let frame = [
@@ -584,16 +602,18 @@ impl AppWindow {
                 f32::from(bounds.size.height),
             ];
             let id = this.id;
-            if let Some(browser) = weak.upgrade() {
+            if let Some(browser) = this.browser.upgrade() {
                 browser.update(cx, |browser, _| browser.app_frame(id, frame));
             }
         })
         .detach();
         // The close button asks the page first, as closing a tab does.
-        let (weak, close_id) = (browser.downgrade(), id);
+        let view = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
-            with_browser(&weak, main, cx, |this, window, cx| {
-                this.request_discard(lifecycle::Discard::CloseApp(close_id), window, cx)
+            let _ = view.update(cx, |this, cx| {
+                this.browser(cx, move |browser, window, cx| {
+                    browser.request_discard(lifecycle::Discard::CloseApp(id), window, cx)
+                })
             });
             false
         });
@@ -779,6 +799,11 @@ impl Render for AppWindow {
                     browser.request_discard(lifecycle::Discard::CloseApp(id), window, cx)
                 })
             }))
+            .on_action(cx.listener(move |this, _: &CloseWindow, _, cx| {
+                this.browser(cx, move |browser, window, cx| {
+                    browser.request_discard(lifecycle::Discard::CloseApp(id), window, cx)
+                })
+            }))
             .on_action(cx.listener(move |this, _: &PopIn, _, cx| {
                 this.browser(cx, move |browser, window, cx| {
                     browser.return_app(id, window, cx)
@@ -823,6 +848,7 @@ impl Render for AppWindow {
             .on_action(|_: &menu_bar::ShowAll, _, cx| cx.unhide_other_apps())
             // The rest belong to the browser window.
             .on_action(move |action: &NewTab, _, cx| forward(main, action.boxed_clone(), cx))
+            .on_action(move |action: &NewWindow, _, cx| forward(main, action.boxed_clone(), cx))
             .on_action(move |action: &NewPrivateTab, _, cx| forward(main, action.boxed_clone(), cx))
             .on_action(move |action: &OpenFile, _, cx| forward(main, action.boxed_clone(), cx))
             .on_action(move |action: &FocusAddress, _, cx| forward(main, action.boxed_clone(), cx))

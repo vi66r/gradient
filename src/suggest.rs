@@ -510,7 +510,7 @@ impl Browser {
             return;
         };
         // The title still belongs to the previous page; the new one follows.
-        self.history.visit(space, &url, "", history::now());
+        self.shared.history.borrow_mut().visit(space, &url, "", history::now());
     }
 
     pub(crate) fn record_title(&mut self, id: u64) {
@@ -526,7 +526,7 @@ impl Browser {
             .and_then(|page| page.url().ok())
             .unwrap_or_else(|| tab.saved.url.clone());
         let title = tab.saved.title.clone();
-        self.history.retitle(space, &url, &title);
+        self.shared.history.borrow_mut().retitle(space, &url, &title);
     }
 
     /// The field's text changed by the user's hand: re-rank, complete
@@ -550,9 +550,9 @@ impl Browser {
         let previous = std::mem::take(&mut self.suggest.typed);
         let grew = value.len() > previous.len() && value.starts_with(&previous);
         let complete = grew && !composing && selection == (value.len()..value.len());
-        let engine = self.settings.search;
+        let engine = self.shared.settings.borrow().search;
         let asking = askable(&value, engine)
-            .filter(|_| self.settings.suggest_searches && !self.current_space().private);
+            .filter(|_| self.shared.settings.borrow().suggest_searches && !self.current_space().private);
         let remote = asking
             .as_deref()
             .and_then(|query| self.remote.get(engine, query))
@@ -603,18 +603,15 @@ impl Browser {
             })
             .collect();
         let space = self.current_space();
-        let entries = if space.private {
-            &[][..]
-        } else {
-            self.history.entries(space.id)
-        };
+        let mut history = self.shared.history.borrow_mut();
+        let entries = if space.private { &[][..] } else { history.entries(space.id) };
         rank(
             value,
             complete,
             &tabs,
             entries,
             remote,
-            self.settings.search,
+            self.shared.settings.borrow().search,
             history::now(),
         )
     }
@@ -671,7 +668,7 @@ impl Browser {
             if self.icons.contains_key(&key) || self.icon_requests.contains(&key) {
                 continue;
             }
-            if let Some((bytes, fresh)) = self.icon_cache.read(&key)
+            if let Some((bytes, fresh)) = self.shared.icon_cache.read(&key)
                 && let Some(format) = crate::favicon::sniff(&bytes)
             {
                 let image = Arc::new(gpui::Image::from_bytes(format, bytes));
@@ -863,7 +860,7 @@ impl Browser {
             let confirmed = answer.await == Ok(1);
             let _ = this.update_in(cx, |this, _, cx| {
                 this.discard_pending = false;
-                if confirmed && let Err(error) = this.history.clear(id) {
+                if confirmed && let Err(error) = this.shared.history.borrow_mut().clear(id) {
                     this.notice = Some(format!("History not cleared: {error}"));
                 }
                 cx.notify();

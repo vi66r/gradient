@@ -60,7 +60,7 @@ impl Browser {
         }
         let origin = Self::tab_site(tab)?;
         let profile = self.profile_of(tab.id)?;
-        if self.permissions.allowed(&profile, &origin, &[Kind::Agents]) {
+        if self.shared.permissions.borrow().allowed(&profile, &origin, &[Kind::Agents]) {
             return Some(Access::Trusted { origin });
         }
         match &tab.grant {
@@ -174,7 +174,7 @@ impl Browser {
                     let Some(profile) = this.profile_of(id) else {
                         return;
                     };
-                    if let Err(error) = this.permissions.allow(&profile, &origin, &[Kind::Agents]) {
+                    if let Err(error) = this.shared.permissions.borrow_mut().allow(&profile, &origin, &[Kind::Agents]) {
                         this.notice = Some(error.to_string());
                     }
                     cx.notify();
@@ -207,19 +207,15 @@ impl Browser {
                     let Some(profile) = this.profile_of(id) else {
                         return;
                     };
-                    if let Err(error) = this.permissions.revoke(&profile, &origin, Kind::Agents) {
+                    if let Err(error) = this.shared.permissions.borrow_mut().revoke(&profile, &origin, Kind::Agents) {
                         this.notice = Some(error.to_string());
                     }
                     // Stopping means stopping: no tab on it stays shared.
-                    for tab in this.tabs.iter_mut() {
-                        if tab
-                            .grant
-                            .as_ref()
-                            .is_some_and(|(shared, _)| *shared == origin)
-                        {
-                            tab.grant = None;
-                        }
-                    }
+                    this.unshare(&origin);
+                    this.tell_others(cx, move |this, _, cx| {
+                        this.unshare(&origin);
+                        cx.notify();
+                    });
                     cx.notify();
                 });
             }
@@ -237,6 +233,35 @@ impl Browser {
             if let Some((origin, _)) = &tab.grant
                 && Self::tab_site(tab).as_ref() != Some(origin)
             {
+                tab.grant = None;
+            }
+        }
+    }
+
+    /// This window's tabs that agents may use.
+    fn agent_tabs(&self) -> Vec<Value> {
+        self.all_tabs()
+            .filter_map(|tab| {
+                let access = self.agent_access(tab)?;
+                let space = self
+                    .space_of(tab.id)
+                    .map(|index| self.spaces[index].name.clone())
+                    .unwrap_or_default();
+                Some(json!({
+                    "tab_id": tab.id,
+                    "title": tab.saved.title,
+                    "url": tab.saved.url,
+                    "space": space,
+                    "access": if access.trusted() { "trusted" } else { "shared" },
+                }))
+            })
+            .collect()
+    }
+
+    /// Stops sharing every tab on a site.
+    fn unshare(&mut self, origin: &str) {
+        for tab in &mut self.tabs {
+            if tab.grant.as_ref().is_some_and(|(shared, _)| shared == origin) {
                 tab.grant = None;
             }
         }
@@ -279,23 +304,10 @@ impl Browser {
             "Unexpected or missing arguments"
         );
         if command.name == "browser_tabs" {
-            let tabs: Vec<Value> = self
-                .all_tabs()
-                .filter_map(|tab| {
-                    let access = self.agent_access(tab)?;
-                    let space = self
-                        .space_of(tab.id)
-                        .map(|index| self.spaces[index].name.clone())
-                        .unwrap_or_default();
-                    Some(json!({
-                        "tab_id": tab.id,
-                        "title": tab.saved.title,
-                        "url": tab.saved.url,
-                        "space": space,
-                        "access": if access.trusted() { "trusted" } else { "shared" },
-                    }))
-                })
-                .collect();
+            let mut tabs = self.agent_tabs();
+            for other in self.other_browsers() {
+                tabs.extend(other.read(cx).agent_tabs());
+            }
             let _ = command.reply.send(Ok(json!({ "tabs": tabs })));
             return Ok(());
         }
@@ -401,7 +413,7 @@ impl Browser {
         match level.as_str() {
             "trust" => {
                 if let Some(profile) = self.profile_of(id) {
-                    let _ = self.permissions.allow(&profile, &origin, &[Kind::Agents]);
+                    let _ = self.shared.permissions.borrow_mut().allow(&profile, &origin, &[Kind::Agents]);
                 }
             }
             "share" => {

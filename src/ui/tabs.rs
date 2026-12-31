@@ -13,12 +13,11 @@ pub(super) enum List {
 
 /// The lists' gap between cells, which a folded one gives up too.
 const GAP: f32 = 4.;
-/// How far a folder's tabs stand in from it, and the line that ties them to
-/// it: down from the middle of its icon.
-const INSET: f32 = 20.;
-const LINE: f32 = 16.;
+/// How far a folder's tabs stand in from it, and nested tabs from theirs.
+const INSET: f32 = 12.;
 
-/// The ground a folder and its tabs share among the icons.
+/// The ground a folder and its tabs share among the icons, and a tab and
+/// those nested under it.
 fn folder_ground(p: Palette) -> Rgba {
     rgba((p.muted << 8) | 0x1c)
 }
@@ -34,11 +33,12 @@ impl Browser {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let mut items = Vec::new();
+        let standings = self.standings();
         let mut index = 0;
         for folder in self.folders() {
-            items.push(self.folder_header(list, folder, p, cx));
+            items.push(self.folder_header(list, folder, &standings, p, cx));
             while index < self.tabs.len() && self.tabs[index].saved.folder == Some(folder.id) {
-                items.push(self.folder_tab(list, index, p, window, cx));
+                items.push(self.placed_tab(list, index, &standings, p, window, cx));
                 index += 1;
             }
         }
@@ -52,7 +52,9 @@ impl Browser {
             }
             items.push(self.new_tab_cell(list, p, cx));
         }
-        items.extend((index..self.tabs.len()).map(|index| self.tab_cell(list, index, p, window, cx)));
+        items.extend(
+            (index..self.tabs.len()).map(|index| self.placed_tab(list, index, &standings, p, window, cx)),
+        );
         items
     }
 
@@ -80,31 +82,84 @@ impl Browser {
         &self,
         list: List,
         index: usize,
+        standing: Standing,
         p: Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match list {
-            List::Rows => self.tab_row(index, p, window, cx).into_any_element(),
-            List::Icons => self.tab_square(index, p, window, cx).into_any_element(),
-            List::Strip => self.strip_tab(index, p, window, cx).into_any_element(),
+            List::Rows => self.tab_row(index, standing, p, window, cx).into_any_element(),
+            List::Icons => self.tab_square(index, standing, p, window, cx).into_any_element(),
+            List::Strip => self.strip_tab(index, standing, p, window, cx).into_any_element(),
         }
     }
 
-    /// A tab in a folder: set in from it, and folded away while it's closed.
-    /// The tab you're on always shows.
-    fn folder_tab(
+    /// How many tabs a folded one hides, at its end; under the pointer the
+    /// controls take its place.
+    pub(super) fn fold_tally(&self, tab: &Tab, standing: Standing, p: Palette) -> Option<Div> {
+        (tab.saved.folded && standing.nested > 0).then(|| {
+            div()
+                .flex_shrink_0()
+                .pr_1()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .text_size(px(11.5))
+                .text_color(rgb(p.muted))
+                .child(standing.nested.to_string())
+                .child(Icon::new(IconName::ChevronRight).size_3())
+        })
+    }
+
+    /// Shows or puts away the tabs nested under one.
+    pub(super) fn fold_control(
+        &self,
+        tab: &Tab,
+        standing: Standing,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let (id, folded) = (tab.id, tab.saved.folded);
+        (standing.nested > 0).then(|| {
+            let label = if folded { "Show Nested Tabs" } else { "Hide Nested Tabs" };
+            row_control(("fold-tab", id), label.into(), self.dark, p)
+                .tooltip(placed(move || Tooltip::new(label)))
+                .child(
+                    Icon::new(if folded { IconName::ChevronRight } else { IconName::ChevronDown }).size_3p5(),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_fold(id, cx);
+                }))
+        })
+    }
+
+    /// A tab in its place: set in from its folder and from the tab it's nested
+    /// under, and put away while either is closed over it. The tab you're on
+    /// always shows.
+    fn placed_tab(
         &self,
         list: List,
         index: usize,
+        standings: &[Standing],
         p: Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tab = &self.tabs[index];
+        let standing = standings[index];
+        let foldered = tab.saved.folder.is_some();
+        let depth = usize::from(standing.inside) + usize::from(foldered);
         let open = motion::transition(
             format!("fold-{list:?}-{}", tab.id),
-            if self.tab_shows(index) { 1. } else { 0. },
+            if standing.shows { 1. } else { 0. },
+            Transition::new(NORMAL).ease(ease_out_quint()),
+            window,
+            cx,
+        );
+        let inset = motion::transition(
+            format!("inset-{list:?}-{}", tab.id),
+            depth as f32 * INSET,
             Transition::new(NORMAL).ease(ease_out_quint()),
             window,
             cx,
@@ -115,53 +170,74 @@ impl Browser {
         if open < 0.005 {
             return place.into_any_element();
         }
-        let cell = self.tab_cell(list, index, p, window, cx);
-        let line = div()
-            .absolute()
-            .bg(rgba((p.muted << 8) | if self.dark { 0x47 } else { 0x52 }));
+        let cell = self.tab_cell(list, index, standing, p, window, cx);
         let folding = open < 0.995;
         let place = place
             .relative()
             .flex()
             .when(folding, |place| place.overflow_hidden().opacity(open));
+        // The next tab on show, if it's of the same family or folder.
+        let next = (index + 1..self.tabs.len()).find(|&next| standings[next].shows);
+        let family = standing.inside || standing.nested > 0;
         match list {
             List::Rows => {
                 let playing = tab.page.is_some() && tab.media.as_ref().is_some_and(|media| media.shown);
                 let height = 34. + if playing { MEDIA_STRIP } else { 0. };
                 place
                     .flex_col()
-                    .pl(px(INSET))
+                    .pl(px(inset))
                     .when(folding, |place| place.h(px(height * open)))
-                    .child(line.left(px(LINE)).top(px(-GAP)).bottom_0().w(px(1.)))
                     .child(cell)
             }
             List::Icons => place
                 .w_full()
                 .justify_center()
                 .when(folding, |place| place.h(px(SQUARE * open)))
-                // No room to stand in: the folder and its tabs share a ground.
-                .child({
-                    let next = (index + 1..self.tabs.len()).find(|&next| self.tab_shows(next));
-                    let last = next.is_none_or(|next| self.tabs[next].saved.folder != tab.saved.folder);
-                    div()
-                        .absolute()
-                        .left(px((COMPACT - SQUARE) / 2.))
-                        .w(px(SQUARE))
-                        .top(px(-GAP))
-                        .bottom_0()
-                        .bg(folder_ground(p))
-                        .when(last, |ground| ground.rounded_b(px(R_CONTROL)))
+                // No room to stand in: a folder and its tabs share a ground,
+                // and so do a tab and those nested under it.
+                .when(foldered || family, |place| {
+                    let first = !foldered && !standing.inside;
+                    let last = next.is_none_or(|next| {
+                        if foldered {
+                            self.tabs[next].saved.folder != tab.saved.folder
+                        } else {
+                            !standings[next].inside
+                        }
+                    });
+                    place.child(
+                        div()
+                            .absolute()
+                            .left(px((COMPACT - SQUARE) / 2.))
+                            .w(px(SQUARE))
+                            .top(px(if first { 0. } else { -GAP }))
+                            .bottom_0()
+                            .bg(folder_ground(p))
+                            .when(first, |ground| ground.rounded_t(px(R_CONTROL)))
+                            .when(last, |ground| ground.rounded_b(px(R_CONTROL))),
+                    )
                 })
                 .child(cell),
             List::Strip => place
                 .flex_1()
-                // A loose tab's padding, so all tabs come out one width.
+                // A tab's padding, so all tabs come out one width.
                 .flex_basis(px(12. * open))
                 .h_full()
                 .items_center()
                 .min_w(px(layouts::STRIP_TAB_MIN * open))
                 .max_w(px(layouts::STRIP_TAB_MAX * open))
-                .child(line.left(px(-GAP)).right_0().bottom(px(2.)).h(px(1.)))
+                // Under a folder's tabs, or a tab and those nested under it.
+                .when(foldered || family, |place| {
+                    let first = !foldered && !standing.inside;
+                    place.child(
+                        div()
+                            .absolute()
+                            .bg(rgba((p.muted << 8) | if self.dark { 0x47 } else { 0x52 }))
+                            .left(px(if first { 8. } else { -GAP }))
+                            .right_0()
+                            .bottom(px(2.))
+                            .h(px(1.)),
+                    )
+                })
                 .child(cell),
         }
         .into_any_element()
@@ -172,6 +248,7 @@ impl Browser {
         &self,
         list: List,
         folder: &model::SavedFolder,
+        standings: &[Standing],
         p: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -260,9 +337,10 @@ impl Browser {
                 .justify_center()
                 .rounded(px(R_CONTROL))
                 .when(
-                    self.tabs.iter().enumerate().any(|(index, tab)| {
-                        tab.saved.folder == Some(id) && self.tab_shows(index)
-                    }),
+                    self.tabs
+                        .iter()
+                        .zip(standings)
+                        .any(|(tab, standing)| tab.saved.folder == Some(id) && standing.shows),
                     |header| header.rounded_b_none().bg(folder_ground(p)),
                 )
                 .child(

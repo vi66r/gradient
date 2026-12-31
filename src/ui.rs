@@ -27,7 +27,7 @@ pub(crate) struct Palette {
     title: u32,
     muted: u32,
     hover: u32,
-    selected: u32,
+    pub(crate) selected: u32,
     accent: u32,
     on_accent: u32,
 }
@@ -95,9 +95,17 @@ pub(crate) fn card_top() -> f32 {
 
 /// Where the traffic lights sit: level with the tab strip's controls, or with
 /// the address bar's beside the sidebar. In between while the layout moves.
-pub(crate) fn traffic_lights() -> Point<Pixels> {
-    let strip = ((card_top() - CARD_MARGIN) / (CONTROL_ZONE - CARD_MARGIN)).clamp(0., 1.);
+pub(crate) fn lights_at(card_top: f32) -> Point<Pixels> {
+    let strip = ((card_top - CARD_MARGIN) / (CONTROL_ZONE - CARD_MARGIN)).clamp(0., 1.);
     point(px(16.), px(16. + (HEAD - CONTROL_ZONE) * (1. - strip)))
+}
+
+/// Where the card's top edge comes to rest.
+pub(crate) fn card_rest(arrangement: Arrangement) -> f32 {
+    match arrangement {
+        Arrangement::Sidebar | Arrangement::Classic => CARD_MARGIN,
+        Arrangement::Top => CONTROL_ZONE,
+    }
 }
 
 /// Where the page starts in the window now: under its address bar.
@@ -147,6 +155,8 @@ const R_LIST: f32 = 14.;
 const FAST: Duration = Duration::from_millis(140);
 pub(crate) const NORMAL: Duration = Duration::from_millis(200);
 
+use crate::folders::Standing;
+
 mod layouts;
 mod tabs;
 
@@ -173,7 +183,7 @@ impl Browser {
     /// The sidebar: full, or compact (square icons). It glides between the
     /// two widths.
     fn sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let compact = self.settings.compact_sidebar;
+        let compact = self.compact;
         let full = if compact { COMPACT } else { SIDEBAR };
         let top = self.arrangement() == Arrangement::Top;
         let width = motion::transition(
@@ -688,7 +698,7 @@ impl Browser {
                     .children(chips),
             )
             // Outside the scrolling row, so it's always within reach.
-            .when(saved < model::MAX_SPACES, |section| {
+            .when(self.is_main() && saved < model::MAX_SPACES, |section| {
                 section.child(
                     div()
                         .id("new-space")
@@ -741,6 +751,7 @@ impl Browser {
     fn tab_row(
         &self,
         index: usize,
+        standing: Standing,
         p: Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -876,7 +887,7 @@ impl Browser {
                     .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
                     .child(title.clone()),
             )
-            // Shared with agents: says so in the tab itself; a click stops it.
+            .children(self.fold_tally(tab, standing, p))
             // Open to agents: says so in the tab itself; a click stops it.
             .when_some(self.agent_access(tab), |header, access| {
                 let trusted = access.trusted();
@@ -926,6 +937,7 @@ impl Browser {
                     .bg(rgb(if selected { p.selected } else { p.hover }))
                     .opacity(0.)
                     .group_hover(group.clone(), |s| s.opacity(1.))
+                    .children(self.fold_control(tab, standing, p, cx))
                     .when(!tab.private && tab.saved.url != START, |controls| {
                         controls.child(
                             row_control(("pop-out-tab", tab.id), format!("Open {title} in an app window"), self.dark, p)
@@ -1293,7 +1305,9 @@ impl Render for Browser {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Every change to the tabs ends in a render, so extensions hear of
         // them here; unchanged tabs cost a comparison.
-        self.sync_extension_tabs();
+        self.publish_tabs();
+        self.title_window(window);
+        self.sync_extensions(cx);
         self.sync_menus(cx);
         self.sync_apps(cx);
         let p = palette(self.dark);
@@ -1308,6 +1322,9 @@ impl Render for Browser {
                 page.set_shared(access.map(|_| (agent_color(p, self.dark, trusted), pulse)));
                 page.set_agent_trust(trusted);
             }
+        }
+        if let Some(page) = &self.tabs[self.active].page {
+            page.swipe_out(self.back_to(self.active).is_some());
         }
         self.follow_active_tab(window, cx);
         let reveal = motion::transition(
@@ -1451,6 +1468,21 @@ impl Render for Browser {
             .on_action(
                 cx.listener(|this, _: &NewTab, w, cx| this.new_tab(START.into(), false, w, cx)),
             )
+            .on_action(cx.listener(|this, _: &NewWindow, w, cx| this.new_window(w, cx)))
+            // A tab dragged clear of the list; see `windows.rs`.
+            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<DraggedTab>, w, cx| {
+                this.tear(event, w, cx)
+            }))
+            .capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, w, cx| {
+                this.drop_torn(event.position, w, cx)
+            }))
+            // The one above hears only what comes up over the window.
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, w, cx| {
+                    this.drop_torn(event.position, w, cx)
+                }),
+            )
             .on_action(
                 cx.listener(|this, _: &NewPrivateTab, w, cx| {
                     this.new_tab(START.into(), true, w, cx)
@@ -1479,6 +1511,7 @@ impl Render for Browser {
                 this.open_paths(paths.paths(), false, w, cx)
             }))
             .on_action(cx.listener(|this, _: &CloseTab, w, cx| this.close(this.active, w, cx)))
+            .on_action(cx.listener(|this, _: &CloseWindow, w, cx| this.close_window(w, cx)))
             .on_action(cx.listener(|this, _: &ReopenTab, w, cx| {
                 this.reopen_tab(w, cx)
             }))
@@ -1517,8 +1550,8 @@ impl Render for Browser {
             )
             .on_action(cx.listener(|this, _: &CopyUrl, _, cx| this.copy_url(cx)))
             .on_action(cx.listener(|this, action: &TabMenu, w, cx| this.tab_command(action, w, cx)))
-            .on_action(cx.listener(|this, _: &Back, _, _| this.history(false)))
-            .on_action(cx.listener(|this, _: &Forward, _, _| this.history(true)))
+            .on_action(cx.listener(|this, _: &Back, w, cx| this.history(false, w, cx)))
+            .on_action(cx.listener(|this, _: &Forward, w, cx| this.history(true, w, cx)))
             .on_action(cx.listener(|this, _: &Reload, w, cx| this.reload(w, cx)))
             .on_action(cx.listener(|this, _: &NextTab, w, cx| {
                 this.step_tab(true, w, cx)
@@ -1746,10 +1779,7 @@ impl Browser {
     /// (beside the sidebar). Its height moves with the layout toggle; the
     /// strip is clipped from the top, so it slides in and out from above.
     fn top_chrome(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let target = match self.arrangement() {
-            Arrangement::Sidebar | Arrangement::Classic => CARD_MARGIN,
-            Arrangement::Top => CONTROL_ZONE,
-        };
+        let target = card_rest(self.arrangement());
         let height = motion::transition(
             format!("card-top-{}", self.layout_epoch),
             target,
@@ -1757,9 +1787,10 @@ impl Browser {
             window,
             cx,
         );
-        let before = traffic_lights();
+        let [.., before] = self.chrome.get();
+        let (before, lights) = (lights_at(before), lights_at(height));
         CARD_TOP.with(|top| top.set(height));
-        let lights = traffic_lights();
+        self.chrome.set([sidebar_width(), page_top(), card_inset(), height]);
         if lights != before {
             // AppKit may call back into the window as they move.
             window.defer(cx, move |window, _| window.set_traffic_light_position(lights));
@@ -2945,6 +2976,11 @@ fn label(text: &'static str, p: Palette) -> impl IntoElement {
 #[derive(Clone)]
 pub(crate) struct DraggedTab {
     pub id: u64,
+    /// The tab it's nested under as the drag begins.
+    pub home: Option<u64>,
+    /// Clear of the list, where a picture of its page follows the pointer
+    /// instead.
+    pub loose: Rc<std::cell::Cell<bool>>,
     title: SharedString,
     ink: u32,
     ground: u32,
@@ -2970,7 +3006,7 @@ impl Render for TabPreview {
             .rounded(px(R_CONTROL))
             .bg(rgb(self.tab.ground))
             .shadow_lg()
-            .opacity(0.95)
+            .opacity(if self.tab.loose.get() { 0. } else { 0.95 })
             .text_size(px(13.))
             .text_color(rgb(self.tab.ink))
             .font_family(if cfg!(target_os = "macos") {
@@ -3152,14 +3188,16 @@ impl Browser {
                     .py(px(6.))
                     .gap_1()
                     .children(spaces)
-                    .child(
-                        square_button("new-space", "New Space", IconName::Plus, p)
-                            .size(px(28.))
-                            .rounded_full()
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.new_space(window, cx)),
-                            ),
-                    )
+                    .when(self.is_main(), |dock| {
+                        dock.child(
+                            square_button("new-space", "New Space", IconName::Plus, p)
+                                .size(px(28.))
+                                .rounded_full()
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.new_space(window, cx)),
+                                ),
+                        )
+                    })
                     .child(self.dock_line().w(px(36.)).my_1())
                     // Downloads need the full sidebar; this opens it.
                     .when(
@@ -3215,6 +3253,7 @@ impl Browser {
     fn tab_square(
         &self,
         index: usize,
+        standing: Standing,
         p: Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3277,6 +3316,25 @@ impl Browser {
                         cx.stop_propagation();
                         this.toggle_media_muted(id, cx);
                     })),
+                )
+            })
+            // How many tabs it hides; a click shows them.
+            .when(tab.saved.folded && standing.nested > 0, |square| {
+                let count = standing.nested.min(99);
+                square.child(
+                    badge(("fold-square", id), "Show nested tabs", IconName::ChevronDown, p)
+                        .left(px(-2.))
+                        .bottom(px(-2.))
+                        .w_auto()
+                        .min_w(px(16.))
+                        .px(px(3.))
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(count.to_string())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_fold(id, cx);
+                        })),
                 )
             })
             .child(
@@ -3388,8 +3446,11 @@ impl Browser {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let lifted = self.dragging == Some(id) && cx.has_active_drag();
+        let tab = self.tabs.iter().find(|tab| tab.id == id);
         let preview = DraggedTab {
             id,
+            home: tab.and_then(|tab| tab.parent),
+            loose: Default::default(),
             title,
             ink: p.ink,
             ground: p.selected,
@@ -3407,14 +3468,20 @@ impl Browser {
                     if !event.bounds.contains(&position) {
                         return;
                     }
-                    let dragged = event.drag(cx).id;
+                    let (dragged, home) = (event.drag(cx).id, event.drag(cx).home);
                     this.dragging = Some(dragged);
                     let after = if horizontal {
                         position.x >= event.bounds.center().x
                     } else {
                         position.y >= event.bounds.center().y
                     };
-                    this.drag_tab_over(dragged, id, after, cx);
+                    let front = this.tabs[this.active].id;
+                    if folders::drag_over(&mut this.tabs, dragged, home, id, after) {
+                        let front = this.tabs.iter().position(|tab| tab.id == front);
+                        this.active = front.unwrap_or(0);
+                        this.dirty = true;
+                        cx.notify();
+                    }
                 }),
             )
             .on_drop(cx.listener(|this, _: &DraggedTab, _, cx| {
@@ -3422,36 +3489,6 @@ impl Browser {
                 this.save();
                 cx.notify();
             }))
-    }
-
-    /// The dragged tab takes `over`'s place once the pointer crosses that
-    /// tab's middle, so a small move doesn't make the two bounce.
-    fn drag_tab_over(&mut self, dragged: u64, over: u64, lower_half: bool, cx: &mut Context<Self>) {
-        if dragged == over {
-            return;
-        }
-        let position = |id| self.tabs.iter().position(|tab| tab.id == id);
-        let (Some(from), Some(to)) = (position(dragged), position(over)) else {
-            return;
-        };
-        if (from < to && !lower_half) || (from > to && lower_half) {
-            return;
-        }
-        let active = self.tabs[self.active].id;
-        // It joins the folder it's dragged into, and leaves the tab that
-        // opened it.
-        let folder = self.tabs[to].saved.folder;
-        let mut tab = self.tabs.remove(from);
-        tab.saved.folder = folder;
-        tab.opener = None;
-        self.tabs.insert(to, tab);
-        self.active = self
-            .tabs
-            .iter()
-            .position(|tab| tab.id == active)
-            .unwrap_or(0);
-        self.dirty = true;
-        cx.notify();
     }
 }
 

@@ -340,13 +340,23 @@ pub fn display_host(value: &str) -> String {
         .unwrap_or_else(|| "New Tab".into())
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SavedTab {
     pub url: String,
     pub title: String,
     /// The folder it's in, by `SavedFolder::id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<u32>,
+    /// How deep it's nested: under the nearest tab above it that's less deep.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub level: u16,
+    /// The tabs nested under it are folded away.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub folded: bool,
+}
+
+fn is_zero(level: &u16) -> bool {
+    *level == 0
 }
 
 /// A folder of tabs in a Space; its tabs name it.
@@ -444,6 +454,31 @@ pub struct Session {
     pub version: u32,
     pub spaces: Vec<SavedSpace>,
     pub current: usize,
+    /// The browser windows beside the main one, which has the Spaces.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<SavedWindow>,
+}
+
+/// A browser window beside the main one: a Space, with tabs of its own.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedWindow {
+    /// The Space, by `SavedSpace::id`.
+    pub space: String,
+    /// See `engine::ScreenFrame`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<[f32; 4]>,
+    #[serde(default, skip_serializing_if = "Layout::is_sidebar")]
+    pub layout: Layout,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<SavedFolder>,
+    pub tabs: Vec<SavedTab>,
+    pub active: usize,
+}
+
+impl SavedWindow {
+    pub fn profile(&self) -> Option<[u8; 16]> {
+        uuid::Uuid::parse_str(&self.space).ok().map(|id| *id.as_bytes())
+    }
 }
 
 /// The single tab list sessions held before Spaces.
@@ -451,6 +486,19 @@ pub struct Session {
 struct LegacySession {
     tabs: Vec<SavedTab>,
     active: usize,
+}
+
+/// Whether a window's or Space's folders and tabs are ones Gradient saves.
+fn check<'a>(folders: &[SavedFolder], mut tabs: impl Iterator<Item = &'a SavedTab>) -> Result<()> {
+    if folders.len() > MAX_FOLDERS
+        || folders.iter().any(|folder| folder.name.chars().count() > FOLDER_NAME_MAX)
+    {
+        bail!("The session contains an invalid folder.");
+    }
+    if tabs.any(|tab| tab.url != START && !allowed_address(&tab.url)) {
+        bail!("The session contains an unsupported address.");
+    }
+    Ok(())
 }
 
 impl Session {
@@ -462,11 +510,12 @@ impl Session {
                 vec![SavedTab {
                     url: START.into(),
                     title: "New Tab".into(),
-                    folder: None,
+                    ..Default::default()
                 }],
                 0,
             )],
             current: 0,
+            windows: Vec::new(),
         }
     }
 
@@ -480,6 +529,7 @@ impl Session {
                 version: 2,
                 spaces: vec![SavedSpace::first(profile, legacy.tabs, legacy.active)],
                 current: 0,
+                windows: Vec::new(),
             }
         } else {
             serde_json::from_value(value)?
@@ -499,6 +549,7 @@ impl Session {
             .spaces
             .iter()
             .map(|space| space.tabs.len() + space.apps.len())
+            .chain(self.windows.iter().map(|window| window.tabs.len()))
             .sum::<usize>()
             > 1000
         {
@@ -512,17 +563,13 @@ impl Session {
             if space.name.chars().count() > SPACE_NAME_MAX || space.color >= SPACE_COLORS {
                 bail!("The session contains an invalid Space.");
             }
-            if space.folders.len() > MAX_FOLDERS
-                || space.folders.iter().any(|folder| folder.name.chars().count() > FOLDER_NAME_MAX)
-            {
-                bail!("The session contains an invalid folder.");
-            }
-            let apps = space.apps.iter().map(|app| &app.tab);
-            for tab in space.tabs.iter().chain(apps) {
-                if tab.url != START && !allowed_address(&tab.url) {
-                    bail!("The session contains an unsupported address.");
-                }
-            }
+            check(&space.folders, space.tabs.iter().chain(space.apps.iter().map(|app| &app.tab)))?;
+        }
+        if self.windows.len() > 1000 {
+            bail!("The session contains too many windows.");
+        }
+        for window in &self.windows {
+            check(&window.folders, window.tabs.iter())?;
         }
         Ok(())
     }
@@ -711,7 +758,7 @@ mod tests {
         session.spaces[0].tabs = vec![SavedTab {
             url,
             title: String::new(),
-            folder: None,
+            ..Default::default()
         }];
         assert!(session.validate().is_ok());
     }
@@ -753,7 +800,7 @@ mod tests {
             tab: SavedTab {
                 url: "https://mail.example/".into(),
                 title: "Mail".into(),
-                folder: None,
+                ..Default::default()
             },
             frame: Some([40., 60., 1000., 760.]),
         });

@@ -197,6 +197,14 @@ impl crate::Browser {
         self.poll_downloads(cx);
     }
 
+    /// Takes over the list of a window that closed.
+    pub(crate) fn adopt_downloads(&mut self, downloads: Vec<Download>, cx: &mut gpui::Context<Self>) {
+        self.downloads.extend(downloads);
+        if self.downloads.iter().any(Download::active) {
+            self.poll_downloads(cx);
+        }
+    }
+
     pub(crate) fn download_ended(&mut self, id: u64, ok: bool) {
         if let Some(download) = self.downloads.iter_mut().find(|download| download.id == id) {
             download.state = if ok { State::Done } else { State::Failed };
@@ -313,7 +321,7 @@ impl crate::Browser {
         tab.saved = crate::model::SavedTab {
             url: crate::model::START.into(),
             title: "New Tab".into(),
-            folder: None,
+            ..Default::default()
         };
         self.dirty = true;
         if index == self.active {

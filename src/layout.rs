@@ -70,7 +70,7 @@ pub(crate) enum Move {
 
 impl Browser {
     pub(crate) fn arrangement(&self) -> Arrangement {
-        Arrangement::of(self.current_space().layout, self.settings.compact_sidebar)
+        Arrangement::of(self.current_space().layout, self.compact)
     }
 
     /// Whether the page should stand behind its picture: under the
@@ -99,7 +99,7 @@ impl Browser {
         if self.arrangement() == Arrangement::Top {
             return;
         }
-        self.move_chrome(Change::Compact(!self.settings.compact_sidebar), window, cx);
+        self.move_chrome(Change::Compact(!self.compact), window, cx);
     }
 
     /// Moves the chrome: beside the live page when the sidebar collapses or
@@ -156,8 +156,9 @@ impl Browser {
         match target {
             Change::Layout(layout) => self.spaces[self.space].layout = layout,
             Change::Compact(compact) => {
-                self.settings.compact_sidebar = compact;
-                if let Err(error) = self.settings.save(self.store.dir()) {
+                self.compact = compact;
+                self.shared.settings.borrow_mut().compact_sidebar = compact;
+                if let Err(error) = self.shared.settings.borrow().save(self.shared.store.dir()) {
                     self.notice = Some(format!("Setting not saved: {error}"));
                 }
             }

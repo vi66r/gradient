@@ -348,7 +348,7 @@ impl Browser {
     }
 
     fn search_rows(&self, p: Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let current = self.settings.search;
+        let current = self.shared.settings.borrow().search;
         let engines = div()
             .flex()
             .flex_wrap()
@@ -376,12 +376,13 @@ impl Browser {
                     .on_click(cx.listener(move |this, _, _, cx| this.set_search_engine(engine, cx)))
             }));
         let suggest = Switch::new("suggest-searches")
-            .checked(self.settings.suggest_searches)
+            .checked(self.shared.settings.borrow().suggest_searches)
             .color(hsla(p.accent))
             .accessibility_label("Suggest searches as you type")
             .on_click(cx.listener(|this, on: &bool, _, cx| {
-                this.settings.suggest_searches = *on;
-                if let Err(error) = this.settings.save(this.store.dir()) {
+                this.shared.settings.borrow_mut().suggest_searches = *on;
+                this.refresh_others(cx);
+                if let Err(error) = this.shared.settings.borrow().save(this.shared.store.dir()) {
                     this.notice = Some(format!("Setting not saved: {error}"));
                 }
                 cx.notify();
@@ -406,7 +407,7 @@ impl Browser {
         p: Palette,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let pages = self.history.entries(id).len();
+        let pages = self.shared.history.borrow_mut().entries(id).len();
         let history = div()
             .flex()
             .gap_2()
@@ -441,7 +442,7 @@ impl Browser {
     }
 
     fn permission_rows(&self, p: Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let sites = self.permissions.all(&self.profile);
+        let sites = self.shared.permissions.borrow().all(&self.profile);
         if sites.is_empty() {
             return vec![note_row(
                 "Sites you allow to use your camera, microphone, location or notifications, and sites you trust with agents, show up here.",
@@ -470,7 +471,7 @@ impl Browser {
 
     fn extension_rows(&self, id: [u8; 16], p: Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut rows: Vec<AnyElement> = self
-            .extensions
+            .shared.extensions.borrow()
             .space(&id)
             .iter()
             .enumerate()

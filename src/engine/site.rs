@@ -18,9 +18,12 @@ use objc2_web_kit::{
     WKSecurityOrigin, WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWindowFeatures,
 };
 use objc2::Message;
-use objc2_app_kit::{NSImage, NSMenu, NSMenuItem, NSUserInterfaceItemIdentification};
+use objc2_app_kit::{NSEvent, NSEventPhase, NSImage, NSMenu, NSMenuItem, NSUserInterfaceItemIdentification};
 use objc2_foundation::{NSString, NSURL};
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 /// `WKNavigationAction.buttonNumber` for the middle button. WebKit reports
 /// a button mask (left 1, right 2, middle 4), not AppKit's button number.
@@ -51,6 +54,22 @@ pub struct Ivars {
     /// "Open Link in New Tab" items. A menu item only keeps a weak target, so
     /// the delegate itself (alive as long as the page) answers them.
     menu_link: RefCell<Option<String>>,
+}
+
+/// How far fingers go for a swipe to leave the page, in points.
+const SWIPE_BACK: f64 = 90.;
+
+thread_local! {
+    /// The page being swiped, and how far, rightward positive. There is one
+    /// trackpad and AppKit is on one thread.
+    static SWIPE: Cell<(u64, f64)> = const { Cell::new((0, 0.)) };
+}
+
+/// The page a finished swipe leaves, and whether that is forward. See
+/// `Page::swipe_out`.
+pub fn take_swipe() -> Option<(u64, bool)> {
+    let (id, travel) = SWIPE.with(|swipe| swipe.replace((0, 0.)));
+    (travel.abs() >= SWIPE_BACK).then_some((id, travel < 0.))
 }
 
 /// WebKit's identifiers for its "… in New Window" context-menu items
@@ -184,6 +203,13 @@ define_class!(
             menu.retain()
         }
 
+        // WebKit SPI (WKUIDelegatePrivate): sideways swipes the page itself
+        // has no use for, while `Page::swipe_out` hands them over.
+        #[unsafe(method(_webView:didNotHandleWheelEvent:))]
+        unsafe fn unhandled_wheel(&self, view: &WKWebView, event: &NSEvent) {
+            self.follow_swipe(view, event);
+        }
+
         #[unsafe(method(gradientOpenLinkInNewTab:))]
         fn open_link_in_new_tab(&self, _sender: Option<&AnyObject>) {
             self.open_menu_link(false);
@@ -200,6 +226,23 @@ define_class!(
 );
 
 impl Site {
+    fn follow_swipe(&self, view: &WKWebView, event: &NSEvent) {
+        let phase = event.phase();
+        // While WebKit follows swipes itself, this has none to follow; and
+        // after the fingers lift, what still scrolls is no swipe.
+        if phase.is_empty() || unsafe { view.allowsBackForwardNavigationGestures() } {
+            return;
+        }
+        let id = self.ivars().policy.id;
+        let (x, y) = (event.scrollingDeltaX(), event.scrollingDeltaY());
+        SWIPE.with(|swipe| {
+            let (page, travel) = swipe.get();
+            let so_far = if page != id || phase.contains(NSEventPhase::Began) { 0. } else { travel };
+            let x = if x.abs() > y.abs() { x } else { 0. };
+            swipe.set((id, so_far + x));
+        });
+    }
+
     fn adapt_menu(&self, view: &WKWebView, menu: &NSMenu, element: &AnyObject) {
         let link = link_under_pointer(element).filter(|url| link_may_open(view, url));
         *self.ivars().menu_link.borrow_mut() = link.clone();

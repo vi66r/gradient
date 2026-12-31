@@ -113,7 +113,10 @@ pub enum Event {
     Icon(String, Option<Vec<u8>>),
     /// A primary click in window coordinates (top-left origin) that native
     /// views may consume before GPUI sees it.
-    NativeClick(Point<Pixels>),
+    NativeClick(isize, Point<Pixels>),
+    /// Fingers lifted off the trackpad after scrolling; see `take_swipe`.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    FingersLifted,
     /// Something a web extension did or asked for; see `extensions.rs`.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Extension(ExtensionEvent),
@@ -684,6 +687,9 @@ pub struct Page {
     shared: Cell<Option<(u32, bool)>>,
     #[cfg(target_os = "macos")]
     agent_trusted: Cell<bool>,
+    /// See `swipe_out`.
+    #[cfg(target_os = "macos")]
+    swipes_out: Cell<bool>,
     #[cfg(target_os = "macos")]
     glow: std::cell::RefCell<Option<objc2::rc::Retained<glow::Glow>>>,
     /// Shown in the browser's card (rounded) rather than filling an app
@@ -785,6 +791,33 @@ impl Page {
             self.file_gate.set(true);
             Ok(self.raw.load_url(url)?)
         }
+    }
+
+    /// Whether a swipe back leaves the page, for the shell to return to the
+    /// tab that opened it (`take_swipe`). WebKit's own gesture only
+    /// goes through history, and without any the page stretches at its left
+    /// edge instead, using the swipe up; both are off meanwhile.
+    pub fn swipe_out(&self, out: bool) {
+        #[cfg(target_os = "macos")]
+        if self.swipes_out.replace(out) != out {
+            use objc2::{msg_send, sel};
+            use wry::WebViewExtMacOS;
+            /// `_WKRectEdge`: left 1, top 2, right 4, bottom 8.
+            const UPRIGHT: usize = 2 | 8;
+            const ALL: usize = 15;
+            let view = self.raw.webview();
+            unsafe {
+                // Private, so checked for: without it a swipe just stretches.
+                let bands = sel!(_setRubberBandingEnabled:);
+                if msg_send![&*view, respondsToSelector: bands] {
+                    let edges = if out { UPRIGHT } else { ALL };
+                    let _: () = msg_send![&*view, _setRubberBandingEnabled: edges];
+                    view.setAllowsBackForwardNavigationGestures(!out);
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = out;
     }
 
     /// Whether Back and Forward have a page to go to, for the toolbar.
@@ -1002,6 +1035,8 @@ impl Page {
             backdrop: Cell::new(0xffffff),
             shared: Cell::new(None),
             agent_trusted: Cell::new(false),
+            #[cfg(target_os = "macos")]
+            swipes_out: Cell::new(false),
             glow: std::cell::RefCell::new(None),
             card: Cell::new(true),
             #[cfg(target_os = "macos")]
@@ -1549,10 +1584,11 @@ pub fn watch_native_clicks(events: Sender<Event>) {
             return event.as_ptr();
         };
         let native = unsafe { event.as_ref() };
+        let window_number = native.windowNumber();
         if let Some(content) = native.window(mtm).and_then(|window| window.contentView()) {
             let location = native.locationInWindow();
             let height = content.frame().size.height;
-            let _ = events.try_send(Event::NativeClick(gpui::point(
+            let _ = events.try_send(Event::NativeClick(window_number, gpui::point(
                 gpui::px(location.x as f32),
                 gpui::px((height - location.y) as f32),
             )));
@@ -1564,6 +1600,32 @@ pub fn watch_native_clicks(events: Sender<Event>) {
         NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::LeftMouseDown, &handler)
     };
     std::mem::forget(monitor);
+}
+
+/// WebKit reports a swipe the page had no use for, but never its end.
+#[cfg(target_os = "macos")]
+pub fn watch_swipes(events: Sender<Event>) {
+    use objc2_app_kit::{NSEvent, NSEventMask, NSEventPhase};
+    use std::ptr::NonNull;
+    let handler = block2::RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+        if unsafe { event.as_ref() }.phase().contains(NSEventPhase::Ended) {
+            let _ = events.try_send(Event::FingersLifted);
+        }
+        event.as_ptr()
+    });
+    // The monitor lives as long as the app; AppKit copies the handler.
+    let monitor = unsafe {
+        NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::ScrollWheel, &handler)
+    };
+    std::mem::forget(monitor);
+}
+
+/// The page a finished swipe leaves, and whether that is forward.
+pub fn take_swipe() -> Option<(u64, bool)> {
+    #[cfg(target_os = "macos")]
+    return site::take_swipe();
+    #[cfg(not(target_os = "macos"))]
+    None
 }
 
 #[cfg(target_os = "macos")]
@@ -2171,6 +2233,8 @@ mod fade;
 #[cfg(target_os = "macos")]
 mod find;
 #[cfg(target_os = "macos")]
+mod ghost;
+#[cfg(target_os = "macos")]
 mod glow;
 #[cfg(target_os = "macos")]
 mod media;
@@ -2347,4 +2411,184 @@ pub fn without_window_animations(window: &Window) {
     }
     #[cfg(not(target_os = "macos"))]
     let _ = window;
+}
+
+/// A window's place on screen in AppKit's own points (x, y, width, height,
+/// from the primary screen's bottom left). GPUI's are relative to whichever
+/// screen the window is on, so they can't be compared or restored.
+pub type ScreenFrame = [f32; 4];
+
+pub fn screen_frame(window: &Window) -> Option<ScreenFrame> {
+    #[cfg(target_os = "macos")]
+    return native_window(window).map(|native| {
+        let frame = native.frame();
+        [frame.origin.x, frame.origin.y, frame.size.width, frame.size.height].map(|n| n as f32)
+    });
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        None
+    }
+}
+
+/// `frame` moved (and made smaller) as little as needed to be all on one
+/// screen, since the one it was on may be gone; and that screen's number and
+/// whole frame.
+#[cfg(target_os = "macos")]
+fn on_screen(frame: ScreenFrame) -> Option<([f64; 4], u64, objc2_foundation::NSRect)> {
+    use objc2_app_kit::NSScreen;
+    let mtm = objc2::MainThreadMarker::new()?;
+    let [x, y, width, height] = frame.map(f64::from);
+    let overlap = |screen: &NSScreen| {
+        let screen = screen.visibleFrame();
+        let across = (x + width).min(screen.origin.x + screen.size.width) - x.max(screen.origin.x);
+        let down = (y + height).min(screen.origin.y + screen.size.height) - y.max(screen.origin.y);
+        across.max(0.) * down.max(0.)
+    };
+    let screen = NSScreen::screens(mtm)
+        .iter()
+        .max_by(|a, b| overlap(a).total_cmp(&overlap(b)))?;
+    let room = screen.visibleFrame();
+    let (width, height) = (width.min(room.size.width), height.min(room.size.height));
+    let x = x.clamp(room.origin.x, room.origin.x + room.size.width - width);
+    let y = y.clamp(room.origin.y, room.origin.y + room.size.height - height);
+    let key = objc2_foundation::NSString::from_str("NSScreenNumber");
+    let number = screen.deviceDescription().objectForKey(&key)?;
+    let number: usize = unsafe { objc2::msg_send![&number, unsignedIntegerValue] };
+    Some(([x, y, width, height], number as u64, screen.frame()))
+}
+
+/// Where a new window opens to be at `frame`, as GPUI puts it: a display, and
+/// the bounds on it.
+pub fn placement(frame: ScreenFrame) -> Option<(gpui::DisplayId, Bounds<Pixels>)> {
+    #[cfg(target_os = "macos")]
+    {
+        let ([x, y, width, height], number, screen) = on_screen(frame)?;
+        let top = screen.origin.y + screen.size.height - y - height;
+        let at = |n: f64| gpui::px(n as f32);
+        Some((
+            gpui::DisplayId::new(number),
+            Bounds::new(
+                gpui::point(at(x - screen.origin.x), at(top)),
+                gpui::size(at(width), at(height)),
+            ),
+        ))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = frame;
+        None
+    }
+}
+
+/// Moves a window to `frame` when the returned function runs. That must be
+/// outside any GPUI update, which AppKit's word of the move would find busy.
+pub fn move_window(window: &Window, frame: ScreenFrame) -> impl FnOnce() + use<> {
+    #[cfg(target_os = "macos")]
+    let native = native_window(window);
+    #[cfg(not(target_os = "macos"))]
+    let _ = window;
+    move || {
+        #[cfg(target_os = "macos")]
+        if let (Some(native), Some(([x, y, width, height], ..))) = (native, on_screen(frame)) {
+            use objc2_foundation::{NSPoint, NSRect, NSSize};
+            let frame = NSRect::new(NSPoint::new(x, y), NSSize::new(width, height));
+            native.setFrame_display(frame, true);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = frame;
+    }
+}
+
+/// The number AppKit knows a window by, on screen and in its events.
+pub fn window_number(window: &Window) -> isize {
+    #[cfg(target_os = "macos")]
+    return native_window(window).map_or(0, |native| native.windowNumber());
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        0
+    }
+}
+
+/// Takes a window off screen without closing it.
+pub fn hide_window(window: &Window) -> impl FnOnce() + use<> {
+    #[cfg(target_os = "macos")]
+    let native = native_window(window);
+    #[cfg(not(target_os = "macos"))]
+    let _ = window;
+    move || {
+        #[cfg(target_os = "macos")]
+        if let Some(native) = native {
+            native.orderOut(None);
+        }
+    }
+}
+
+/// Where a point of a window is on screen, in `ScreenFrame`'s points, and the
+/// number of the window that shows there.
+pub fn window_under(window: &Window, at: Point<Pixels>) -> ([f32; 2], isize) {
+    let [x, y, _, height] = screen_frame(window).unwrap_or_default();
+    let at = [x + f32::from(at.x), y + height - f32::from(at.y)];
+    #[cfg(target_os = "macos")]
+    return (at, ordinary_window_at(at).unwrap_or(0));
+    #[cfg(not(target_os = "macos"))]
+    (at, 0)
+}
+
+/// The topmost ordinary window, any app's, at a point on screen. Panels and
+/// overlays floating above those, which may well be invisible, don't count.
+#[cfg(target_os = "macos")]
+fn ordinary_window_at([x, y]: [f32; 2]) -> Option<isize> {
+    use objc2::{msg_send, runtime::AnyObject};
+    use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
+    use objc2_foundation::{NSArray, NSDictionary, NSString};
+    type Info = NSDictionary<NSString, AnyObject>;
+    let mtm = objc2::MainThreadMarker::new()?;
+    // The list measures from the primary screen's top, AppKit from its bottom.
+    let height = objc2_app_kit::NSScreen::screens(mtm).firstObject()?.frame().size.height;
+    let (x, y) = (f64::from(x), height - f64::from(y));
+    let list = CGWindowListCopyWindowInfo(CGWindowListOption::OptionOnScreenOnly, 0)?;
+    // Core Foundation's arrays and dictionaries are Foundation's too.
+    let list: &NSArray<Info> = unsafe { &*(&raw const *list).cast() };
+    let number = |info: &NSDictionary<NSString, AnyObject>, key: &str| -> Option<f64> {
+        let value = info.objectForKey(&NSString::from_str(key))?;
+        Some(unsafe { msg_send![&value, doubleValue] })
+    };
+    // Front to back.
+    list.iter().find_map(|info| {
+        if number(&info, "kCGWindowLayer")? != 0. || number(&info, "kCGWindowAlpha")? < 0.05 {
+            return None;
+        }
+        let bounds = info.objectForKey(&NSString::from_str("kCGWindowBounds"))?;
+        let bounds: &Info = unsafe { &*(&raw const *bounds).cast() };
+        let (left, top) = (number(bounds, "X")?, number(bounds, "Y")?);
+        let (right, bottom) = (left + number(bounds, "Width")?, top + number(bounds, "Height")?);
+        let inside = (left..right).contains(&x) && (top..bottom).contains(&y);
+        inside.then(|| number(&info, "kCGWindowNumber"))?.map(|number| number as isize)
+    })
+}
+
+/// What follows the pointer while a tab is dragged out; see `ghost.rs`.
+pub struct Ghost(#[cfg(target_os = "macos")] #[allow(dead_code)] ghost::Ghost);
+
+impl Ghost {
+    pub fn new(title: &str, page: Option<&Page>, ground: u32, ink: u32) -> Option<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            use wry::WebViewExtMacOS;
+            let view = page.map(|page| page.raw.webview());
+            ghost::Ghost::new(title, view.as_ref().map(|view| &***view), ground, ink).map(Self)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (title, page, ground, ink);
+            None
+        }
+    }
+
+    pub fn follow(&self) {
+        #[cfg(target_os = "macos")]
+        self.0.follow();
+    }
 }

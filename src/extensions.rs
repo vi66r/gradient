@@ -574,11 +574,14 @@ impl Browser {
         engine::set_extensions(
             space,
             false,
-            self.extensions.specs(&space),
+            self.shared.extensions.borrow().specs(&space),
             self.events.clone(),
             cx,
         );
         self.apply_private_extensions(cx);
+        for other in self.other_browsers() {
+            other.read(cx).apply_private_extensions(cx);
+        }
     }
 
     pub(crate) fn apply_private_extensions(&self, cx: &App) {
@@ -586,36 +589,9 @@ impl Browser {
             engine::set_extensions(
                 private.id,
                 true,
-                self.extensions.private_specs(&self.saved_spaces()),
+                self.shared.extensions.borrow().private_specs(&self.saved_spaces()),
                 self.events.clone(),
                 cx,
-            );
-        }
-    }
-
-    /// Describes every Space's tabs to its extensions. Called each frame;
-    /// the engine only acts on changes.
-    pub(crate) fn sync_extension_tabs(&self) {
-        for space in &self.spaces {
-            let (tabs, active) = if space.id == self.current_space().id {
-                (&self.tabs[..], Some(self.active))
-            } else {
-                match self.parked.get(&space.id) {
-                    Some(parked) => (&parked.tabs[..], Some(parked.active)),
-                    None => (&[][..], None),
-                }
-            };
-            let active = active.and_then(|index| tabs.get(index)).map(|tab| tab.id);
-            engine::sync_extension_tabs(
-                space.id,
-                tabs.iter().map(|tab| engine::ExtensionTab {
-                    id: tab.id,
-                    page: tab.page.as_deref(),
-                    title: &tab.saved.title,
-                    url: (tab.saved.url != crate::model::START).then_some(tab.saved.url.as_str()),
-                    loading: tab.loading,
-                }),
-                active,
             );
         }
     }
@@ -644,11 +620,11 @@ impl Browser {
         let space = self.current_space();
         if space.private {
             !self
-                .extensions
+                .shared.extensions.borrow()
                 .private_specs(&self.saved_spaces())
                 .is_empty()
         } else {
-            !self.extensions.space(&space.id).is_empty()
+            !self.shared.extensions.borrow().space(&space.id).is_empty()
         }
     }
 
@@ -706,7 +682,7 @@ impl Browser {
     ) {
         let space = self.current_space().id;
         let space_name = self.current_space().name.clone();
-        let root = self.extensions.root().to_path_buf();
+        let root = self.shared.extensions.borrow().root().to_path_buf();
         let background = cx.background_executor().clone();
         cx.spawn_in(window, async move |this, cx| {
             let staged = background.spawn(async move { stage(&source, &root) }).await;
@@ -728,7 +704,7 @@ impl Browser {
                 let manifest = match manifest {
                     Ok(manifest) => manifest,
                     Err(error) => {
-                        this.extensions.delete_files(&staged.id);
+                        this.shared.extensions.borrow().delete_files(&staged.id);
                         this.notice = Some(format!("The extension couldn’t be added. {error}"));
                         cx.notify();
                         return;
@@ -753,7 +729,7 @@ impl Browser {
         cx: &mut Context<Self>,
     ) {
         if self.discard_pending {
-            self.extensions.delete_files(&staged.id);
+            self.shared.extensions.borrow().delete_files(&staged.id);
             return;
         }
         let name = if manifest.name.is_empty() {
@@ -783,7 +759,7 @@ impl Browser {
             let _ = this.update(cx, |this, cx| {
                 this.discard_pending = false;
                 if !confirmed {
-                    this.extensions.delete_files(&staged.id);
+                    this.shared.extensions.borrow().delete_files(&staged.id);
                     return;
                 }
                 let installed = Installed {
@@ -796,7 +772,7 @@ impl Browser {
                     permissions: manifest.permissions,
                     patterns: manifest.patterns,
                 };
-                if let Err(error) = this.extensions.add(&space, installed) {
+                if let Err(error) = this.shared.extensions.borrow_mut().add(&space, installed) {
                     this.notice = Some(error.to_string());
                 }
                 this.apply_extensions(space, cx);
@@ -813,9 +789,9 @@ impl Browser {
         let mut menu = NativeMenu::new();
         if current.private {
             // The Private Space borrows its extensions from the Spaces.
-            for spec in self.extensions.private_specs(&self.saved_spaces()) {
-                if let Some(owner) = self.extensions.owner(&self.saved_spaces(), &spec.install)
-                    && let Some(installed) = self.extensions.get(&owner, &spec.install)
+            for spec in self.shared.extensions.borrow().private_specs(&self.saved_spaces()) {
+                if let Some(owner) = self.shared.extensions.borrow().owner(&self.saved_spaces(), &spec.install)
+                    && let Some(installed) = self.shared.extensions.borrow().get(&owner, &spec.install)
                 {
                     menu = menu.submenu(
                         installed.name.clone(),
@@ -825,7 +801,7 @@ impl Browser {
             }
             return menu;
         }
-        for installed in self.extensions.space(&current.id) {
+        for installed in self.shared.extensions.borrow().space(&current.id) {
             menu = menu.submenu(
                 installed.name.clone(),
                 self.extension_items(current.id, installed),
@@ -843,10 +819,11 @@ impl Browser {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let Some(owner) = self.extensions.owner(&self.saved_spaces(), install) else {
+        let Some(owner) = self.shared.extensions.borrow().owner(&self.saved_spaces(), install) else {
             return;
         };
-        let Some(installed) = self.extensions.get(&owner, install) else {
+        let store = self.shared.extensions.borrow();
+        let Some(installed) = store.get(&owner, install) else {
             return;
         };
         self.extension_items(owner, installed)
@@ -890,12 +867,12 @@ impl Browser {
         cx: &mut Context<Self>,
     ) {
         let space = action.space;
-        let Some(installed) = self.extensions.get(&space, &action.install).cloned() else {
+        let Some(installed) = self.shared.extensions.borrow().get(&space, &action.install).cloned() else {
             return;
         };
         match action.command {
             ExtensionCommand::Toggle => {
-                if let Err(error) = self.extensions.update(&space, &installed.id, |installed| {
+                if let Err(error) = self.shared.extensions.borrow_mut().update(&space, &installed.id, |installed| {
                     installed.enabled = !installed.enabled
                 }) {
                     self.notice = Some(error.to_string());
@@ -903,7 +880,7 @@ impl Browser {
                 self.apply_extensions(space, cx);
             }
             ExtensionCommand::TogglePrivate => {
-                if let Err(error) = self.extensions.update(&space, &installed.id, |installed| {
+                if let Err(error) = self.shared.extensions.borrow_mut().update(&space, &installed.id, |installed| {
                     installed.private = !installed.private
                 }) {
                     self.notice = Some(error.to_string());
@@ -980,7 +957,7 @@ impl Browser {
                 if let Some(private) = this.spaces.iter().find(|space| space.private) {
                     engine::remove_extension(private.id, &installed.id);
                 }
-                if let Err(error) = this.extensions.remove(&space, &installed.id) {
+                if let Err(error) = this.shared.extensions.borrow_mut().remove(&space, &installed.id) {
                     this.notice = Some(error.to_string());
                 }
                 this.apply_extensions(space, cx);
@@ -1004,7 +981,7 @@ impl Browser {
                 error: Some(error),
             } => {
                 let name = self
-                    .extensions
+                    .shared.extensions.borrow()
                     .get(&space, &install)
                     .map(|installed| installed.name.clone())
                     .unwrap_or_else(|| "An extension".into());
@@ -1071,8 +1048,9 @@ impl Browser {
                 patterns,
             } => {
                 // A private context's grants belong to the Space it came from.
-                if let Some(owner) = self.extensions.owner(&self.saved_spaces(), &install)
-                    && let Err(error) = self.extensions.update(&owner, &install, |installed| {
+                let owner = self.shared.extensions.borrow().owner(&self.saved_spaces(), &install);
+                if let Some(owner) = owner
+                    && let Err(error) = self.shared.extensions.borrow_mut().update(&owner, &install, |installed| {
                         installed.permissions = permissions;
                         installed.patterns = patterns;
                     })
@@ -1124,7 +1102,7 @@ impl Browser {
         cx: &mut Context<Self>,
     ) -> Option<u64> {
         let url = url.unwrap_or_else(|| crate::model::START.into());
-        if self.all_tabs().count() >= 1000 {
+        if self.full() {
             self.notice = Some("Tab limit reached.".into());
             return None;
         }
@@ -1140,7 +1118,7 @@ impl Browser {
                 return (self.ids.get() > before).then(|| self.tabs[self.active].id);
             }
             let id = engine::next_id(&self.ids);
-            let (position, _) = self.place(crate::folders::Place::Fresh);
+            let position = self.place(crate::folders::Place::Fresh).index;
             self.tabs.insert(position, crate::Tab::new(id, url, private));
             self.active += usize::from(position <= self.active);
             self.dirty = true;
@@ -1252,7 +1230,7 @@ impl Browser {
     /// everything they stored.
     pub(crate) fn forget_space_extensions(&mut self, space: [u8; 16], cx: &App) {
         engine::forget_extensions(space, true);
-        if let Err(error) = self.extensions.forget_space(&space) {
+        if let Err(error) = self.shared.extensions.borrow_mut().forget_space(&space) {
             self.notice = Some(error.to_string());
         }
         self.apply_private_extensions(cx);

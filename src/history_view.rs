@@ -137,7 +137,7 @@ impl Browser {
         self.history_items = Rc::new(if private {
             Vec::new()
         } else {
-            items(self.history.entries(id), &query, Local::now())
+            items(self.shared.history.borrow_mut().entries(id), &query, Local::now())
         });
     }
 
@@ -163,8 +163,8 @@ impl Browser {
             return;
         }
         let id = space.id;
-        self.history.remove(id, url);
-        if let Err(error) = self.history.flush() {
+        self.shared.history.borrow_mut().remove(id, url);
+        if let Err(error) = self.shared.history.borrow_mut().flush() {
             self.notice = Some(format!("History not saved: {error}"));
         }
         self.refresh_history();
@@ -209,10 +209,10 @@ impl Browser {
                 }
                 let result = match range.since(Local::now()) {
                     Some(since) => {
-                        this.history.clear_since(id, since);
-                        this.history.flush()
+                        this.shared.history.borrow_mut().clear_since(id, since);
+                        this.shared.history.borrow_mut().flush()
                     }
-                    None => this.history.clear(id),
+                    None => this.shared.history.borrow_mut().clear(id),
                 };
                 if let Err(error) = result {
                     this.notice = Some(format!("History not cleared: {error}"));
@@ -271,7 +271,7 @@ impl Browser {
             if self.icon_misses.contains(&key) {
                 continue;
             }
-            match self.icon_cache.read(&key) {
+            match self.shared.icon_cache.read(&key) {
                 Some((bytes, fresh)) if let Some(format) = crate::favicon::sniff(&bytes) => {
                     let image = std::sync::Arc::new(gpui::Image::from_bytes(format, bytes));
                     self.icons.insert(key, (image, fresh));

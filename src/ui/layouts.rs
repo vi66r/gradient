@@ -22,8 +22,10 @@ impl Browser {
         let tab = &self.tabs[self.active];
         let live = tab.page.is_some() && self.tool.is_none();
         let (can_back, can_forward) = tab.page.as_ref().map_or((false, false), |page| page.can_go());
+        // With nowhere to go back to, it returns to the tab this one came from.
+        let can_back = can_back || self.back_to(self.active).is_some();
         let back = toolbar_command("back", "Back", IconName::ChevronLeft, wash, Some(Box::new(Back)), can_back)
-            .when(can_back, |b| b.on_click(cx.listener(|this, _, _, _| this.history(false))));
+            .when(can_back, |b| b.on_click(cx.listener(|this, _, w, cx| this.history(false, w, cx))));
         let forward = toolbar_command(
             "forward",
             "Forward",
@@ -32,7 +34,7 @@ impl Browser {
             Some(Box::new(Forward)),
             can_forward,
         )
-        .when(can_forward, |b| b.on_click(cx.listener(|this, _, _, _| this.history(true))));
+        .when(can_forward, |b| b.on_click(cx.listener(|this, _, w, cx| this.history(true, w, cx))));
         let reload = if live && tab.loading {
             toolbar_button("stop", "Stop", IconName::X, wash).on_click(cx.listener(|this, _, _, cx| {
                 if let Some(page) = &this.tabs[this.active].page {
@@ -213,7 +215,7 @@ impl Browser {
 
     /// The most the strip's tabs and folders can use.
     fn strip_width(&self) -> f32 {
-        let tabs = (0..self.tabs.len()).filter(|&index| self.tab_shows(index)).count();
+        let tabs = self.standings().iter().filter(|tab| tab.shows).count();
         let folders = self.folders().iter().map(|folder| {
             (64. + folder.name.chars().count() as f32 * 7.5).min(180.) + 4.
         });
@@ -281,6 +283,7 @@ impl Browser {
     pub(super) fn strip_tab(
         &self,
         index: usize,
+        standing: Standing,
         p: Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -342,15 +345,18 @@ impl Browser {
                     .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
                     .child(title.clone()),
             )
+            .children(self.fold_tally(tab, standing, p))
             .child(
                 div()
                     .absolute()
                     .top(px(5.))
                     .right(px(5.))
+                    .flex()
                     .rounded(px(R_CONTROL - 4.))
                     .bg(rgb(if selected { p.selected } else { p.hover }))
                     .opacity(0.)
                     .group_hover(group, |s| s.opacity(1.))
+                    .children(self.fold_control(tab, standing, p, cx))
                     .child(
                         row_control(("strip-close", id), format!("Close {title}"), self.dark, p)
                             .tooltip(placed(|| Tooltip::new("Close Tab")))

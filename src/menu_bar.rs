@@ -7,9 +7,9 @@
 //! wouldn't apply are reworded or left out rather than disabled.
 use crate::agent::Access;
 use crate::{
-    ActualSize, AddExtension, Back, Browser, ClearHistory, CloseTab, CopyUrl, DeleteSpace, Find,
+    ActualSize, AddExtension, Back, Browser, ClearHistory, CloseTab, CloseWindow, CopyUrl, DeleteSpace, Find,
     FindNext, FindPrevious, FocusAddress, Forward, Inspect, NewPrivateTab, NewSpace, NewTab,
-    NewFolder, NextSpace, NextTab, OpenFile, PopIn, PopOut, PreviousSpace, PreviousTab, Print, Quit, Reload,
+    NewWindow, NewFolder, NextSpace, NextTab, OpenFile, PopIn, PopOut, PreviousSpace, PreviousTab, Print, Quit, Reload,
     RenameSpace, ReopenTab, RequestLab, ShowHistory, ShowSettings, SitePermissions, TabCommand,
     TabMenu, ToggleAgent, ToggleLayout, ToggleSidebar, ZoomIn, ZoomOut, model, spaces,
 };
@@ -36,6 +36,8 @@ pub(crate) struct MenuState {
     tab: u64,
     live: bool,
     agent: Option<Agent>,
+    /// Whether the tab can move to a window of its own.
+    leaves: bool,
     /// Other regular Spaces the tab can move to.
     elsewhere: Vec<([u8; 16], String)>,
     spaces: Vec<String>,
@@ -93,10 +95,11 @@ impl Browser {
             tab: tab.id,
             live: tab.page.is_some(),
             agent,
+            leaves: self.may_leave(self.active),
             elsewhere,
             spaces: self.spaces.iter().map(|space| space.name.clone()).collect(),
             space: self.space,
-            compact: self.settings.compact_sidebar,
+            compact: self.compact,
             top: self.current_space().layout == model::Layout::Top,
             updates: crate::updates::available(),
         }
@@ -105,11 +108,15 @@ impl Browser {
     /// Called on every render: rebuilds the bar only when what it shows
     /// has changed.
     pub(crate) fn sync_menus(&mut self, cx: &mut Context<Self>) {
-        let state = self.menu_state();
-        if self.menus.as_ref() == Some(&state) {
+        // One bar for every window: the one in front fills it.
+        if self.shared.front().is_none_or(|front| front.key != self.key) {
             return;
         }
-        self.menus = Some(state.clone());
+        let state = self.menu_state();
+        if self.shared.menus.borrow().as_ref() == Some(&state) {
+            return;
+        }
+        self.shared.menus.replace(Some(state.clone()));
         cx.defer(move |cx| {
             cx.set_menus(menus(&state));
             crate::engine::native_window_menu();
@@ -117,8 +124,9 @@ impl Browser {
     }
 
     pub(crate) fn select_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        // Those on show: a closed folder's tabs don't count.
-        let shown: Vec<usize> = (0..self.tabs.len()).filter(|&tab| self.tab_shows(tab)).collect();
+        // Those on show: folded ones and a closed folder's don't count.
+        let standings = self.standings();
+        let shown: Vec<usize> = (0..self.tabs.len()).filter(|&tab| standings[tab].shows).collect();
         let last = shown.len() - 1;
         let index = if index == 8 { last } else { index.min(last) };
         self.activate(shown[index], window, cx);
@@ -157,6 +165,9 @@ pub(crate) fn menus(state: &MenuState) -> Vec<Menu> {
             MenuItem::action("Resume Tab", tab(TabCommand::Resume))
         },
     ];
+    if state.leaves {
+        tab_menu.push(MenuItem::action("Move to New Window", tab(TabCommand::ToNewWindow)));
+    }
     if !state.elsewhere.is_empty() {
         tab_menu.push(MenuItem::submenu(
             Menu::new("Move to Space").items(
@@ -212,11 +223,13 @@ pub(crate) fn menus(state: &MenuState) -> Vec<Menu> {
         ])),
         Menu::new("File").items([
             MenuItem::action("New Tab", NewTab),
+            MenuItem::action("New Window", NewWindow),
             MenuItem::action("New Private Tab", NewPrivateTab),
             MenuItem::action("Open Location…", FocusAddress),
             MenuItem::action("Open File…", OpenFile),
             MenuItem::separator(),
             MenuItem::action("Close Tab", CloseTab),
+            MenuItem::action("Close Window", CloseWindow),
             MenuItem::separator(),
             MenuItem::action("Print…", Print),
         ]),
@@ -296,6 +309,7 @@ mod tests {
             tab: 1,
             live,
             agent,
+            leaves: true,
             elsewhere: Vec::new(),
             spaces: vec!["Personal".into(), "Work".into()],
             space: 1,

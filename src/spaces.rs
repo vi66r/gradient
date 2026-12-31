@@ -74,6 +74,8 @@ fn restore(saved: Vec<SavedTab>, next: &mut u64) -> Vec<Tab> {
             let mut tab = Tab::new(*next, saved.url, false);
             tab.saved.title = saved.title;
             tab.saved.folder = saved.folder;
+            tab.saved.level = saved.level;
+            tab.saved.folded = saved.folded;
             *next += 1;
             tab
         })
@@ -82,7 +84,22 @@ fn restore(saved: Vec<SavedTab>, next: &mut u64) -> Vec<Tab> {
         tabs.push(Tab::new(*next, START.into(), false));
         *next += 1;
     }
+    crate::folders::nest(&mut tabs);
     tabs
+}
+
+/// A saved list of tabs in its folders' order, and which one is in front.
+pub(crate) fn restore_tabs(
+    saved: Vec<SavedTab>,
+    active: usize,
+    folders: &[SavedFolder],
+    next: &mut u64,
+) -> (Vec<Tab>, usize) {
+    let mut tabs = restore(saved, next);
+    let front = tabs[active.min(tabs.len() - 1)].id;
+    crate::folders::arrange(&mut tabs, folders);
+    let active = tabs.iter().position(|tab| tab.id == front).unwrap_or(0);
+    (tabs, active)
 }
 
 /// The restored Spaces, which one is on screen, and what the others park.
@@ -112,13 +129,10 @@ pub(crate) fn restore_session(session: Session) -> Restored {
     for (index, saved) in session.spaces.into_iter().enumerate() {
         // `Session::validate` already checked every ID.
         let id = saved.profile().unwrap_or_else(new_id);
-        let mut tabs = restore(saved.tabs, &mut next);
-        let front = tabs[saved.active.min(tabs.len() - 1)].id;
-        crate::folders::arrange(&mut tabs, &saved.folders);
+        let (tabs, active) = restore_tabs(saved.tabs, saved.active, &saved.folders, &mut next);
         restored
             .apps
             .extend(saved.apps.into_iter().map(|app| (id, app)));
-        let active = tabs.iter().position(|tab| tab.id == front).unwrap_or(0);
         restored.spaces.push(Space {
             id,
             name: saved.name,
@@ -193,7 +207,7 @@ impl Browser {
         for space in self.spaces.iter().filter(|space| !space.private) {
             engine::set_notification_sites(
                 space.id,
-                self.permissions
+                self.shared.permissions.borrow()
                     .sites(&space.id, crate::permissions::Kind::Notifications),
             );
         }
@@ -366,6 +380,14 @@ impl Browser {
     }
 
     pub(crate) fn new_space(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Another window shows its one Space; the main one has them all.
+        if !self.is_main() {
+            self.tell_main(cx, |main, window, cx| {
+                main.show_window(window, cx);
+                main.new_space(window, cx);
+            });
+            return;
+        }
         let saved = self.spaces.iter().filter(|space| !space.private).count();
         if saved >= MAX_SPACES {
             self.notice = Some(format!("Gradient keeps at most {MAX_SPACES} Spaces."));
@@ -440,6 +462,7 @@ impl Browser {
                 .collect();
             if !name.is_empty() {
                 self.spaces[self.space].name = name;
+                self.announce_space(self.space, cx);
                 self.save();
             }
         }
@@ -507,6 +530,7 @@ impl Browser {
             }
             SpaceCommand::Color(color) if color < SPACE_COLORS => {
                 self.spaces[index].color = color;
+                self.announce_space(index, cx);
                 self.save();
             }
             SpaceCommand::Color(_) => {}
@@ -540,6 +564,13 @@ impl Browser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.is_main() {
+            self.tell_main(cx, move |main, window, cx| {
+                main.show_window(window, cx);
+                main.delete_space(id, window, cx);
+            });
+            return;
+        }
         let Some(index) = self.spaces.iter().position(|space| space.id == id) else {
             return;
         };
@@ -563,6 +594,13 @@ impl Browser {
                 .filter(|app| app.space == id)
                 .map(|app| app.tab.id),
         );
+        // And the other windows on it.
+        for other in self.other_browsers() {
+            let other = other.read(cx);
+            if other.spaces.iter().any(|space| space.id == id) {
+                ids.extend(other.all_tabs().map(|tab| tab.id));
+            }
+        }
         let tabs = match ids.len() {
             0 | 1 => "Its tab closes".to_string(),
             count => format!("Its {count} tabs close"),
@@ -601,6 +639,7 @@ impl Browser {
             return;
         };
         self.close_space_apps(id, cx);
+        self.tell_others(cx, move |other, window, cx| other.space_deleted(id, window, cx));
         if index == self.space {
             let neighbor = (0..self.spaces.len())
                 .filter(|&other| other != index && !self.spaces[other].private)
@@ -622,10 +661,10 @@ impl Browser {
         // Closing its pages releases the data store; WebKit then erases it.
         drop(self.parked.remove(&id));
         self.prune_downloads();
-        if let Err(error) = self.permissions.forget_profile(&id) {
+        if let Err(error) = self.shared.permissions.borrow_mut().forget_profile(&id) {
             self.notice = Some(error.to_string());
         }
-        if let Err(error) = self.history.forget_space(id) {
+        if let Err(error) = self.shared.history.borrow_mut().forget_space(id) {
             self.notice = Some(format!("The Space’s history couldn’t be erased: {error}"));
         }
         self.forget_space_extensions(id, cx);
@@ -665,7 +704,8 @@ impl Browser {
         }
         let url = self.tab_url(index);
         let title = self.tabs[index].saved.title.clone();
-        let (opener, folder) = (self.tabs[index].opener, self.tabs[index].saved.folder);
+        let (parent, folder) = (self.tabs[index].parent, self.tabs[index].saved.folder);
+        crate::folders::bequeath(&mut self.tabs, &[id]);
         drop(self.tabs.remove(index));
         let mut moved = Tab::new(engine::next_id(&self.ids), url, false);
         moved.saved.title = title;
@@ -679,12 +719,12 @@ impl Browser {
         parked.tabs.insert(top, moved);
         self.prune_downloads();
         if self.tabs.is_empty() {
-            self.new_tab(START.into(), false, window, cx);
+            self.emptied(window, cx);
         } else {
             let active = if index != self.active {
                 self.active - usize::from(index < self.active)
             } else {
-                crate::folders::after_closing(&self.tabs, index, opener, folder, None)
+                crate::folders::after_closing(&self.tabs, index, parent, folder, None)
             };
             self.activate(active, window, cx);
         }
@@ -702,6 +742,7 @@ impl Browser {
             version: 2,
             spaces: Vec::new(),
             current: 0,
+            windows: Vec::new(),
         };
         for space in self.spaces.iter().filter(|space| !space.private) {
             let (tabs, active) = if space.id == self.current_space().id {
@@ -711,12 +752,16 @@ impl Browser {
                     .get(&space.id)
                     .map_or((&[][..], 0), |parked| (&parked.tabs[..], parked.active))
             };
-            let mut saved: Vec<SavedTab> = tabs.iter().map(|tab| tab.saved.clone()).collect();
+            let mut saved: Vec<SavedTab> = tabs
+                .iter()
+                .zip(crate::folders::levels(tabs))
+                .map(|(tab, level)| SavedTab { level, ..tab.saved.clone() })
+                .collect();
             if saved.is_empty() {
                 saved.push(SavedTab {
                     url: START.into(),
                     title: "New Tab".into(),
-                    folder: None,
+                    ..Default::default()
                 });
             }
             if anchor == Some(space.id) {
@@ -758,7 +803,7 @@ mod tests {
         work.tabs.push(SavedTab {
             url: "https://example.com/".into(),
             title: "Example".into(),
-            folder: None,
+            ..Default::default()
         });
         work.active = 5;
         session.spaces.push(work);

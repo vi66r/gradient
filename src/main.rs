@@ -23,6 +23,7 @@ mod spaces;
 mod suggest;
 mod ui;
 mod updates;
+mod windows;
 mod zoom;
 
 use gpui::component::{
@@ -42,9 +43,11 @@ actions!(
     browser,
     [
         NewTab,
+        NewWindow,
         NewPrivateTab,
         OpenFile,
         CloseTab,
+        CloseWindow,
         ReopenTab,
         FocusAddress,
         CopyUrl,
@@ -113,9 +116,12 @@ struct Tab {
     /// The page's zoom level, 1.0 at actual size; see `zoom::Zooms`.
     zoom: f64,
     /// The tab (or app window) whose page opened this one, by a link or
-    /// `window.open`. Its next tabs go below this one, and it comes back to
-    /// the front when this one closes.
+    /// `window.open`. Back returns there, closing this one, once it has no
+    /// page of its own to go back to.
     opener: Option<u64>,
+    /// The tab it's nested under in the list: the one that opened it, until
+    /// it's moved elsewhere; see `folders::parents`.
+    parent: Option<u64>,
     /// When it was opened, for its entrance. `None` for tabs restored or
     /// brought back: those are simply there.
     born: Option<std::time::Instant>,
@@ -143,7 +149,7 @@ impl Tab {
                     model::display_host(&url)
                 },
                 url,
-                folder: None,
+                ..Default::default()
             },
             private,
             loading: false,
@@ -157,12 +163,25 @@ impl Tab {
             agent_navigated: None,
             zoom: 1.,
             opener: None,
+            parent: None,
             born: None,
             declined: Vec::new(),
             committed: None,
             fade_pending: false,
             pending_tint: None,
         }
+    }
+
+    /// Lets go of its page; the address stays.
+    fn rest(&mut self) {
+        self.page = None;
+        self.media = None;
+        self.grant = None;
+        self.loading = false;
+        // Its history goes with the page, so an empty one no longer says it
+        // came straight from there.
+        self.opener = None;
+        self.revision = self.revision.wrapping_add(1);
     }
 }
 
@@ -199,6 +218,15 @@ enum TabCommand {
     Folder(Option<u32>),
     /// Into a new folder.
     NewFolder,
+    /// Shows or puts away the tabs nested under it.
+    Fold,
+    /// Out of the tab it's nested under.
+    Unnest,
+    /// With the tabs nested under it.
+    CloseFamily,
+    /// Into a window of its own, or another one open (by `windows::Open::key`).
+    ToNewWindow,
+    ToWindow(u64),
 }
 
 #[derive(Clone, PartialEq, serde::Deserialize, Action)]
@@ -216,6 +244,26 @@ enum CopyTarget {
 
 
 struct Browser {
+    /// What every browser window shares, and which of them this is; see
+    /// `windows.rs`.
+    shared: Rc<windows::Shared>,
+    key: u64,
+    /// The window that has every Space; any other shows one.
+    main: bool,
+    /// Its window is going away.
+    closing: bool,
+    /// Where the window is on screen, for the session.
+    frame: Option<engine::ScreenFrame>,
+    /// How the window was last laid out: the sidebar's width, the page's top,
+    /// the card's inset and its top (`ui::sidebar_width` and the like are
+    /// those of whichever window drew last).
+    chrome: std::cell::Cell<[f32; 4]>,
+    /// The sidebar shows icons only.
+    compact: bool,
+    /// The dragged tab, once it's clear of the list.
+    torn: Option<windows::Torn>,
+    /// The window's title as AppKit last heard it.
+    titled: String,
     // Native views must drop before the shared Linux WebContext.
     /// The tabs of the Space on screen; see `spaces.rs`.
     tabs: Vec<Tab>,
@@ -261,8 +309,6 @@ struct Browser {
     profile: [u8; 16],
     active: usize,
     ids: engine::Ids,
-    /// Remembered "Allow" answers, per profile and site; never for private tabs.
-    permissions: permissions::Store,
     closed: Vec<folders::Closed>,
     address: Entity<InputState>,
     /// Find in page. The bar belongs to one tab (`finding`) and closes when
@@ -271,15 +317,11 @@ struct Browser {
     finding: Option<u64>,
     /// The active page's matches for the current query, once WebKit reports.
     find_matches: Option<engine::Matches>,
-    zooms: zoom::Zooms,
-    /// Per-Space browsing history; never the Private Space's.
-    history: history::History,
     /// History in the card: its search field and the rows it shows.
     history_search: Entity<InputState>,
     history_query: String,
     history_items: Rc<Vec<history_view::Item>>,
     history_scroll: UniformListScrollHandle,
-    settings: settings::Settings,
     /// The address field's suggestions list; see `suggest.rs`.
     suggest: suggest::Suggestions,
     /// The search engine's suggestions; see `suggest.rs`.
@@ -291,7 +333,6 @@ struct Browser {
     picture_size: Option<Size<Pixels>>,
     focus: FocusHandle,
     events: async_channel::Sender<engine::Event>,
-    store: session::Store,
     dirty: bool,
     notice: Option<String>,
     copy_feedback: Option<CopyTarget>,
@@ -300,8 +341,6 @@ struct Browser {
     dragging: Option<u64>,
     /// Pages in their own windows; see `apps.rs`.
     apps: Vec<apps::AppPage>,
-    /// What the menu bar shows now; see `menu_bar.rs`.
-    menus: Option<menu_bar::MenuState>,
     /// The field was filled and selected ahead of its focus event.
     address_primed: bool,
     /// Where a press on the resting address began, until it clicks or drags.
@@ -310,8 +349,6 @@ struct Browser {
     /// of here, behind this one (`true`) or in front.
     open_elsewhere: Option<bool>,
     discard_pending: bool,
-    #[cfg(target_os = "macos")]
-    termination: Option<engine::TerminationGuard>,
     /// A tool shown in the card instead of the page.
     tool: Option<Tool>,
     request_method: String,
@@ -330,7 +367,6 @@ struct Browser {
     icon_requests: HashSet<String>,
     /// Hosts History found no cached icon for this session.
     icon_misses: HashSet<String>,
-    icon_cache: favicon::DiskCache,
     /// Newest first; memory only. See `downloads.rs`.
     downloads: Vec<downloads::Download>,
     /// A progress refresh loop is running.
@@ -338,8 +374,6 @@ struct Browser {
     /// Tabs a page opened, and the tab that opened each, so a popup that only
     /// started a download can close and hand the download back.
     popups: HashMap<u64, u64>,
-    /// Installed web extensions, per Space; see `extensions.rs`.
-    extensions: extensions::Store,
     /// The current Space's toolbar buttons for the tab in front.
     extension_actions: Vec<extensions::ActionButton>,
     extension_anchors: extensions::Anchors,
@@ -348,9 +382,8 @@ struct Browser {
 
 impl Browser {
     fn new(
-        store: session::Store,
-        saved: Session,
-        notice: Option<String>,
+        shared: Rc<windows::Shared>,
+        start: windows::Start,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -445,38 +478,30 @@ impl Browser {
             }
             cx.notify();
         });
-        let (events, received) = async_channel::bounded(256);
-        #[cfg(target_os = "macos")]
-        engine::watch_native_clicks(events.clone());
-        updates::start();
-        cx.spawn_in(window, async move |this, cx| {
-            while let Ok(event) = received.recv().await {
-                if this
-                    .update_in(cx, |this, window, cx| this.event(event, window, cx))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-        .detach();
-        let restored = spaces::restore_session(saved);
-        let saved_apps = restored.apps;
-        let profile = restored.spaces[restored.current].id;
-        let active = restored.active;
-        let ids = engine::Ids::new(std::cell::Cell::new(restored.next_id));
-        let permissions = permissions::Store::open(store.dir());
-        let icon_cache = favicon::DiskCache::new(store.dir());
-        let zooms = zoom::Zooms::load(store.dir());
-        let history = history::History::new(store.dir());
-        let settings = settings::Settings::load(store.dir());
-        let installed = extensions::Store::open(store.dir());
+        let profile = start.spaces[start.current].id;
+        let active = start.active;
+        let key = Self::enlist(&shared, (!start.main).then_some(profile), window, cx);
+        // Pages of tabs from another window come along, live.
+        for page in start.tabs.iter().filter_map(|tab| tab.page.as_ref()) {
+            page.adopt(window, true);
+        }
         let mut this = Self {
-            tabs: restored.tabs,
-            parked: restored.parked,
+            key,
+            main: start.main,
+            closing: false,
+            frame: engine::screen_frame(window),
+            chrome: Default::default(),
+            compact: start.compact,
+            torn: None,
+            titled: String::new(),
+            ids: shared.ids.clone(),
+            events: shared.events.clone(),
+            shared,
+            tabs: start.tabs,
+            parked: start.parked,
             context: wry::WebContext::new(Some(session::data_dir().join("webkit"))),
-            spaces: restored.spaces,
-            space: restored.current,
+            spaces: start.spaces,
+            space: start.current,
             before_private: None,
             space_epoch: 0,
             layout_epoch: 0,
@@ -494,40 +519,30 @@ impl Browser {
             came_from: None,
             profile,
             active,
-            ids,
-            permissions,
             closed: Vec::new(),
             address,
             find,
             finding: None,
             find_matches: None,
-            zooms,
-            history,
             history_search,
             history_query: String::new(),
             history_items: Default::default(),
             history_scroll: UniformListScrollHandle::new(),
-            settings,
             suggest: Default::default(),
             remote: Default::default(),
             address_bounds: Default::default(),
             picture_size: None,
             focus: cx.focus_handle(),
-            events,
-            store,
             dirty: false,
-            notice,
+            notice: start.notice,
             copy_feedback: None,
             copy_epoch: 0,
-            menus: None,
             apps: Vec::new(),
             dragging: None,
             address_primed: false,
             address_press: None,
             open_elsewhere: None,
             discard_pending: false,
-            #[cfg(target_os = "macos")]
-            termination: None,
             tool: None,
             request_method: "GET".into(),
             request_url,
@@ -541,11 +556,9 @@ impl Browser {
             icons: HashMap::new(),
             icon_requests: HashSet::new(),
             icon_misses: HashSet::new(),
-            icon_cache,
             downloads: Vec::new(),
             downloads_polling: false,
             popups: HashMap::new(),
-            extensions: installed,
             extension_actions: Vec::new(),
             extension_anchors: Default::default(),
             _subscriptions: vec![
@@ -557,30 +570,49 @@ impl Browser {
                 cx.observe_window_appearance(window, |this, window, cx| {
                     this.follow_appearance(window, cx)
                 }),
+                cx.observe_window_activation(window, |this, window, cx| {
+                    this.activation_changed(window, cx)
+                }),
+                cx.observe_window_bounds(window, |this, window, _| {
+                    this.frame = engine::screen_frame(window);
+                    this.dirty = true;
+                }),
             ],
         };
-        this.sync_notification_sites();
-        // Before the first page, so it joins a controller with its Space's
-        // extensions already loading.
-        this.start_extensions(cx);
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = weak.update(cx, |this, cx| this.close_window(window, cx));
+            false
+        });
+        if this.main {
+            this.sync_notification_sites();
+            // Before the first page, so it joins a controller with its Space's
+            // extensions already loading.
+            this.start_extensions(cx);
+        }
+        let top = ui::card_rest(this.arrangement());
+        this.chrome.set([0., 0., 0., top]);
         #[cfg(target_os = "macos")]
         engine::install_backdrop(window);
         #[cfg(target_os = "macos")]
         {
             engine::round_window(window);
             // The toolbar moved them; put them back in the titlebar row.
-            window.set_traffic_light_position(ui::traffic_lights());
+            window.set_traffic_light_position(ui::lights_at(top));
         }
         this.follow_appearance(window, cx);
-        // For screenshots of debug builds only: open a tool at launch.
         // App windows open once the browser window exists.
-        if !saved_apps.is_empty() {
+        if !start.apps.is_empty() {
             cx.defer_in(window, move |this, window, cx| {
-                this.reopen_apps(saved_apps, window, cx)
+                this.reopen_apps(start.apps, window, cx)
             });
         }
+        // For screenshots of debug builds only: open a tool at launch.
         #[cfg(debug_assertions)]
         cx.defer_in(window, |this, window, cx| {
+            if !this.main {
+                return;
+            }
             match std::env::var("GRADIENT_TEST_TOOL").as_deref() {
                 Ok("history") => this.show_tool(Tool::History, window, cx),
                 Ok("settings") => this.show_tool(Tool::Settings, window, cx),
@@ -651,7 +683,7 @@ impl Browser {
         for tab in this.tabs.iter().filter(|tab| !tab.private) {
             if let Some(key) = favicon::host_key(&tab.saved.url)
                 && !this.icons.contains_key(&key)
-                && let Some((bytes, fresh)) = this.icon_cache.read(&key)
+                && let Some((bytes, fresh)) = this.shared.icon_cache.read(&key)
                 && let Some(format) = favicon::sniff(&bytes)
             {
                 this.icons
@@ -693,10 +725,15 @@ impl Browser {
                                 cx.notify();
                             }
                         }
+                        // The drag ended without the button coming up here.
+                        if this.torn.is_some() && !cx.has_active_drag() {
+                            this.torn = None;
+                            cx.notify();
+                        }
                         if this.dirty {
                             this.save();
                         }
-                        if let Err(error) = this.history.flush() {
+                        if let Err(error) = this.shared.history.borrow_mut().flush() {
                             log::error!("History not saved: {error}");
                         }
                     })
@@ -757,7 +794,7 @@ impl Browser {
 
     fn ensure_page(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let tab = &mut self.tabs[index];
-        if tab.saved.url == START || tab.page.is_some() {
+        if tab.saved.url == START || tab.page.is_some() || self.closing {
             return;
         }
         // A restored file may have moved since; rest with Try again.
@@ -785,7 +822,7 @@ impl Browser {
                 page.set_backdrop(ui::page_color(tab.tint, self.dark));
                 // Before the first paint, so a zoomed site never flashes at 100%.
                 tab.zoom = zoom::site(&tab.saved.url)
-                    .map_or(1., |site| self.zooms.get(&site, tab.private));
+                    .map_or(1., |site| self.shared.zooms.borrow().get(&site, tab.private));
                 if !zoom::is_actual_size(tab.zoom) {
                     page.set_zoom(tab.zoom);
                 }
@@ -880,18 +917,17 @@ impl Browser {
             && self.tabs[0].page.is_none())
         .then(|| self.tabs[0].id);
         let private = private || self.current_space().private;
-        if self.all_tabs().count() >= 1000 {
+        if self.full() {
             self.notice = Some("Tab limit reached.".into());
             return;
         }
         let id = engine::next_id(&self.ids);
         let previous = self.tabs.get(self.active).map(|tab| tab.id);
-        let (position, folder) = self.place(place);
+        let spot = self.place(place);
         let mut tab = Tab::new(id, url, private);
-        tab.saved.folder = folder;
         tab.opener = opener;
         tab.born = Some(std::time::Instant::now());
-        self.tabs.insert(position, tab);
+        self.insert_tab(tab, spot);
         if let Some(blank) = placeholder
             && blank != id
             && let Some(index) = self.tabs.iter().position(|tab| tab.id == blank)
@@ -909,7 +945,7 @@ impl Browser {
     }
 
     /// A tab opened behind the current one (a ⌘- or middle-clicked link, a
-    /// middle-clicked History row): below its opener, or on top. It loads
+    /// middle-clicked History row): nested under its opener, or on top. It loads
     /// right away, in the current Space, which already holds `private`.
     fn new_background_tab(
         &mut self,
@@ -919,18 +955,17 @@ impl Browser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.all_tabs().count() >= 1000 {
+        if self.full() {
             self.notice = Some("Tab limit reached.".into());
             return;
         }
         let id = engine::next_id(&self.ids);
-        let (position, folder) =
-            self.place(opener.map_or(folders::Place::Fresh, folders::Place::After));
+        let spot = self.place(opener.map_or(folders::Place::Fresh, folders::Place::Under));
+        let position = spot.index;
         let mut tab = Tab::new(id, url, private);
-        tab.saved.folder = folder;
         tab.opener = opener;
         tab.born = Some(std::time::Instant::now());
-        self.tabs.insert(position, tab);
+        self.insert_tab(tab, spot);
         if position <= self.active {
             self.active += 1;
         }
@@ -941,7 +976,8 @@ impl Browser {
 
     /// Enter in the address field: an address, a search or an app link.
     fn enter_address(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
-        match model::entry(value, self.settings.search) {
+        let search = self.shared.settings.borrow().search;
+        match model::entry(value, search) {
             Ok(model::Entry::Web(url)) => self.navigate(url, window, cx),
             Ok(model::Entry::App(url)) => self.typed_app_link(url, window, cx),
             Err(error) => {
@@ -953,10 +989,11 @@ impl Browser {
 
     /// Settings ▸ Search engine.
     fn set_search_engine(&mut self, engine: model::SearchEngine, cx: &mut Context<Self>) {
-        self.settings.search = engine;
-        if let Err(error) = self.settings.save(self.store.dir()) {
+        self.shared.settings.borrow_mut().search = engine;
+        if let Err(error) = self.shared.settings.borrow().save(self.shared.store.dir()) {
             self.notice = Some(format!("Search engine not saved: {error}"));
         }
+        self.refresh_others(cx);
         cx.notify();
     }
 
@@ -1029,7 +1066,7 @@ impl Browser {
     }
 
     /// A page WebKit opened (a `window.open` popup, a `target=_blank` link).
-    /// It goes right below its opener, which comes back to the front when it
+    /// It's nested under its opener, which comes back to the front when it
     /// closes, and keeps the opener's private store.
     fn opened(
         &mut self,
@@ -1053,23 +1090,23 @@ impl Browser {
         if index.is_none() && self.app(opener).is_none() {
             return;
         }
-        if self.tabs.len() >= 1000 {
+        if self.full() {
             self.notice = Some("Tab limit reached.".into());
             return;
         }
         let private = index.is_some_and(|index| self.tabs[index].private);
         // Its view starts beside its opener's, which may be an app window.
         page.adopt(window, true);
-        let (position, folder) = self.place(folders::Place::After(opener));
+        let spot = self.place(folders::Place::Under(opener));
+        let position = spot.index;
         page.set_backdrop(ui::page_color(None, self.dark));
         let mut tab = Tab::new(id, url, private);
-        tab.saved.folder = folder;
         tab.page = Some(page);
         tab.loading = true;
         tab.revision = 1;
         tab.opener = Some(opener);
         tab.born = Some(std::time::Instant::now());
-        self.tabs.insert(position, tab);
+        self.insert_tab(tab, spot);
         // Lets a page opened only to start a download hand it back.
         self.popups.insert(id, opener);
         if background {
@@ -1096,13 +1133,16 @@ impl Browser {
             return;
         };
         let active = index == self.active;
+        folders::bequeath(&mut self.tabs, &[id]);
         let tab = self.tabs.remove(index);
         // A sign-in popup an app window opened hands the front back to it.
         if let Some(opener) = tab.opener.filter(|opener| self.app(*opener).is_some()) {
             self.show_app(opener, cx);
+        } else if let Some(opener) = tab.opener.filter(|_| active) {
+            self.show_elsewhere(opener, cx);
         }
         if self.tabs.is_empty() {
-            self.new_tab(START.into(), false, window, cx);
+            self.emptied(window, cx);
         } else if active {
             let opener = tab
                 .opener
@@ -1137,7 +1177,7 @@ impl Browser {
             (None, Some(app)) => (&app.tab, app.space),
             (None, None) => return,
         };
-        if !tab.private && self.permissions.allowed(&profile, &site, &kinds) {
+        if !tab.private && self.shared.permissions.borrow().allowed(&profile, &site, &kinds) {
             let _ = reply.try_send(true);
             return;
         }
@@ -1180,7 +1220,7 @@ impl Browser {
                     tab.declined.extend(kinds.iter().copied());
                 }
                 if remember && answer == Some(always) {
-                    if let Err(error) = this.permissions.allow(&profile, &site, &kinds) {
+                    if let Err(error) = this.shared.permissions.borrow_mut().allow(&profile, &site, &kinds) {
                         this.notice = Some(error.to_string());
                     }
                     if kinds.contains(&permissions::Kind::Notifications) {
@@ -1209,7 +1249,7 @@ impl Browser {
             cx.notify();
             return;
         }
-        if self.permissions.site(&self.profile, &site).is_empty() {
+        if self.shared.permissions.borrow().site(&self.profile, &site).is_empty() {
             self.notice = Some(format!("{host} has no saved permissions."));
             cx.notify();
             return;
@@ -1226,7 +1266,7 @@ impl Browser {
         cx: &mut Context<Self>,
     ) {
         let host = model::display_host(&site);
-        let granted = self.permissions.site(&self.profile, &site);
+        let granted = self.shared.permissions.borrow().site(&self.profile, &site);
         if granted.is_empty() || self.discard_pending {
             return;
         }
@@ -1248,7 +1288,7 @@ impl Browser {
                 if !confirmed {
                     return;
                 }
-                if let Err(error) = this.permissions.forget(&this.profile, &site) {
+                if let Err(error) = this.shared.permissions.borrow_mut().forget(&this.profile, &site) {
                     this.notice = Some(error.to_string());
                 }
                 if granted.contains(&permissions::Kind::Notifications) {
@@ -1279,7 +1319,7 @@ impl Browser {
                 if background {
                     self.new_background_tab(Some(id), url, private, window, cx);
                 } else {
-                    self.new_tab_at(folders::Place::After(id), Some(id), url, private, window, cx);
+                    self.new_tab_at(folders::Place::Under(id), Some(id), url, private, window, cx);
                 }
                 return;
             }
@@ -1414,9 +1454,9 @@ impl Browser {
         self.request_discard(lifecycle::Discard::Close(self.tabs[index].id), window, cx);
     }
 
-    fn remember_closed(&mut self, saved: SavedTab, index: usize) {
-        self.closed.push(folders::Closed { saved, index });
-        if self.closed.len() > 20 {
+    fn remember_closed(&mut self, closed: folders::Closed) {
+        self.closed.push(closed);
+        if self.closed.len() > folders::MAX_CLOSED {
             self.closed.remove(0);
         }
     }
@@ -1432,6 +1472,8 @@ impl Browser {
     ) {
         let active = self.tabs[self.active].id;
         let active = if ids.contains(&active) { keep } else { active };
+        let closing_parents: Vec<Option<u64>> = self.tabs.iter().map(|tab| tab.parent).collect();
+        folders::bequeath(&mut self.tabs, ids);
         let (closing, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.tabs)
             .into_iter()
             .enumerate()
@@ -1440,35 +1482,39 @@ impl Browser {
         // Reopen restores the topmost of them first, so each one's place is
         // there again when its turn comes.
         for (index, tab) in closing.into_iter().rev().filter(|(_, tab)| !tab.private) {
-            self.remember_closed(tab.saved, index);
+            let parent = closing_parents[index];
+            self.remember_closed(folders::Closed { saved: tab.saved, index, parent });
         }
         self.prune_downloads();
         match self.tabs.iter().position(|tab| tab.id == active) {
             Some(index) => self.activate(index, window, cx),
-            None if self.tabs.is_empty() => self.new_tab(START.into(), false, window, cx),
+            None if self.tabs.is_empty() => self.emptied(window, cx),
             None => self.activate(0, window, cx),
         }
         self.save();
     }
 
     fn close_unchecked(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let gone = self.tabs[index].id;
+        folders::bequeath(&mut self.tabs, &[gone]);
         let tab = self.tabs.remove(index);
         if !tab.private {
-            self.remember_closed(tab.saved.clone(), index);
+            let (saved, parent) = (tab.saved.clone(), tab.parent);
+            self.remember_closed(folders::Closed { saved, index, parent });
         }
-        let (id, opener, folder) = (tab.id, tab.opener, tab.saved.folder);
+        let (id, parent, folder) = (tab.id, tab.parent, tab.saved.folder);
         let came_from = self.came_from.filter(|(tab, _)| *tab == id).map(|(_, from)| from);
         drop(tab);
         self.prune_downloads();
         if self.tabs.is_empty() && self.current_space().private {
             self.leave_private(window, cx);
         } else if self.tabs.is_empty() {
-            self.new_tab(START.into(), false, window, cx);
+            self.emptied(window, cx);
         } else {
             let active = if index != self.active {
                 self.active - usize::from(index < self.active)
             } else {
-                folders::after_closing(&self.tabs, index, opener, folder, came_from)
+                folders::after_closing(&self.tabs, index, parent, folder, came_from)
             };
             self.activate(active, window, cx);
         }
@@ -1558,7 +1604,23 @@ impl Browser {
             }
             menu = menu.separator().submenu("Move to Space", spaces);
         }
+        if !tab.private {
+            menu = menu.separator().menu_with_disabled(
+                "Move to New Window",
+                !self.may_leave(index),
+                item(ToNewWindow),
+            );
+            let mut windows = NativeMenu::new();
+            let others = self.windows_for_tabs(cx);
+            for (key, title) in &others {
+                windows = windows.menu(title.clone(), item(ToWindow(*key)));
+            }
+            if !others.is_empty() {
+                menu = menu.submenu("Move to Window", windows);
+            }
+        }
         let own = tab.saved.folder;
+        let standing = self.standings()[index];
         let mut folders = NativeMenu::new();
         for folder in self.folders() {
             folders = folders.menu_with_disabled(
@@ -1574,9 +1636,23 @@ impl Browser {
         if own.is_some() {
             menu = menu.menu("Take Out of Folder", item(Folder(None)));
         }
-        menu.separator()
-            .menu("Close Tab", item(Close))
-            .menu_with_disabled("Close Other Tabs", self.tabs.len() < 2, item(CloseOthers))
+        if standing.inside {
+            menu = menu.menu("Take Out of Group", item(Unnest));
+        }
+        if standing.nested > 0 {
+            menu = menu.menu(
+                if tab.saved.folded { "Show Nested Tabs" } else { "Hide Nested Tabs" },
+                item(Fold),
+            );
+        }
+        menu = menu.separator().menu("Close Tab", item(Close));
+        if standing.nested > 0 {
+            menu = menu.menu(
+                format!("Close Tab and {} Nested", standing.nested),
+                item(CloseFamily),
+            );
+        }
+        menu.menu_with_disabled("Close Other Tabs", self.tabs.len() < 2, item(CloseOthers))
             .menu_with_disabled(
                 "Close Tabs Below",
                 index + 1 >= self.tabs.len(),
@@ -1609,8 +1685,8 @@ impl Browser {
             }
             Duplicate => {
                 let (url, private) = (self.tab_url(index), self.tabs[index].private);
-                // Below the original, as anything opened from a tab is.
-                self.new_tab_at(folders::Place::After(id), Some(id), url, private, window, cx);
+                // Below the original, at its level: a copy, not its child.
+                self.new_tab_at(folders::Place::Beside(id), None, url, private, window, cx);
             }
             Suspend => self.request_discard(lifecycle::Discard::Suspend(id), window, cx),
             Resume => self.ensure_page(index, window, cx),
@@ -1619,6 +1695,22 @@ impl Browser {
             PopOut => self.pop_out(index, window, cx),
             Folder(folder) => self.move_to_folder(id, folder, cx),
             NewFolder => self.new_folder(Some(id), window, cx),
+            Fold => self.toggle_fold(id, cx),
+            Unnest => self.unnest(id, cx),
+            ToNewWindow => {
+                self.send_tab(id, windows::Destination::New { dropped: None }, window, cx)
+            }
+            ToWindow(key) => self.send_tab(id, windows::Destination::Window(key), window, cx),
+            CloseFamily => {
+                let end = folders::family_end(&self.tabs, index);
+                let ids: Vec<u64> = self.tabs[index..end].iter().map(|tab| tab.id).collect();
+                // The nearest tab outside takes over if the front one closes.
+                let keep = (0..self.tabs.len())
+                    .filter(|at| !(index..end).contains(at))
+                    .min_by_key(|&at| at.abs_diff(index))
+                    .map_or(0, |at| self.tabs[at].id);
+                self.request_discard(lifecycle::Discard::CloseTabs { keep, ids }, window, cx);
+            }
             MoveTo(space) => {
                 self.request_discard(lifecycle::Discard::MoveTab { id, space }, window, cx)
             }
@@ -1901,8 +1993,8 @@ impl Browser {
     }
 
     fn save(&mut self) -> bool {
-        let snapshot = self.session_snapshot();
-        if let Err(error) = self.store.save(&snapshot) {
+        self.publish_session();
+        if let Err(error) = self.shared.save() {
             self.notice = Some(format!("Session not saved: {error}"));
             return false;
         }
@@ -2098,28 +2190,6 @@ impl Browser {
                 background,
             } => self.opened(opener, id, url, background, window, cx),
             engine::Event::Closed(id) => self.page_closed(id, window, cx),
-            engine::Event::NotificationClicked(identifier) => {
-                // The page hears the click either way; its tab comes forward.
-                let tab = engine::notification_clicked(&identifier);
-                if let Some(id) = tab
-                    && self.app(id).is_some()
-                {
-                    cx.activate(true);
-                    self.show_app(id, cx);
-                    return;
-                }
-                if let Some(id) = tab
-                    && let Some(space) = self.space_of(id)
-                {
-                    self.switch_space(space, window, cx);
-                }
-                let tab = tab.and_then(|id| self.tabs.iter().position(|tab| tab.id == id));
-                if let Some(index) = tab {
-                    self.activate(index, window, cx);
-                }
-                cx.activate(true);
-                window.activate_window();
-            }
             engine::Event::Permission {
                 id,
                 site,
@@ -2145,7 +2215,7 @@ impl Browser {
                     if background {
                         self.new_background_tab(Some(id), url, private, window, cx);
                     } else {
-                        let place = folders::Place::After(id);
+                        let place = folders::Place::Under(id);
                         self.new_tab_at(place, Some(id), url, private, window, cx);
                     }
                     if self.ids.get() > popup {
@@ -2176,20 +2246,7 @@ impl Browser {
             engine::Event::PageBecameDownload { id, empty } => {
                 self.page_became_download(id, empty, window, cx)
             }
-            engine::Event::Icon(key, bytes) => {
-                match bytes.and_then(|bytes| Some((favicon::sniff(&bytes)?, bytes))) {
-                    Some((format, bytes)) => {
-                        self.icon_requests.remove(&key);
-                        self.icons
-                            .insert(key, (Arc::new(Image::from_bytes(format, bytes)), true));
-                    }
-                    // Leave the host marked so a failing site isn't asked again.
-                    None => {
-                        self.icon_requests.insert(key);
-                    }
-                }
-            }
-            engine::Event::NativeClick(point) => {
+            engine::Event::NativeClick(_, point) => {
                 let on_page = self.tool.is_none()
                     && self.tabs[self.active]
                         .page
@@ -2199,9 +2256,28 @@ impl Browser {
                     self.release_address(window, cx);
                 }
             }
+            // `windows::Shared::deliver` sees to these.
+            engine::Event::NotificationClicked(_)
+            | engine::Event::Icon(..)
+            | engine::Event::FingersLifted => {}
             engine::Event::Extension(event) => self.extension_event(event, window, cx),
         }
         cx.notify();
+    }
+
+    /// A site icon was fetched, or couldn't be.
+    fn icon_arrived(&mut self, key: String, bytes: Option<Vec<u8>>) {
+        match bytes.and_then(|bytes| Some((favicon::sniff(&bytes)?, bytes))) {
+            Some((format, bytes)) => {
+                self.icon_requests.remove(&key);
+                self.icons
+                    .insert(key, (Arc::new(Image::from_bytes(format, bytes)), true));
+            }
+            // Leave the host marked so a failing site isn't asked again.
+            None => {
+                self.icon_requests.insert(key);
+            }
+        }
     }
 
     /// Uses the disk copy when fresh; otherwise asks the page which icon it
@@ -2220,7 +2296,7 @@ impl Browser {
             return;
         }
         if !self.icons.contains_key(&key)
-            && let Some((bytes, fresh)) = self.icon_cache.read(&key)
+            && let Some((bytes, fresh)) = self.shared.icon_cache.read(&key)
             && let Some(format) = favicon::sniff(&bytes)
         {
             self.icons.insert(
@@ -2237,7 +2313,7 @@ impl Browser {
         self.icon_requests.insert(key.clone());
         let page_url = tab.saved.url.clone();
         let events = self.events.clone();
-        let cache = self.icon_cache.clone();
+        let cache = self.shared.icon_cache.clone();
         let _ = page
             .raw
             .evaluate_script_with_callback(favicon::DISCOVER, move |json| {
@@ -2356,9 +2432,19 @@ impl Browser {
             cx.notify();
             return;
         };
-        if let Err(error) = self.zooms.set(site.clone(), zoom, private) {
+        if let Err(error) = self.shared.zooms.borrow_mut().set(site.clone(), zoom, private) {
             self.notice = Some(format!("Zoom level not saved: {error}"));
         }
+        self.apply_site_zoom(&site);
+        self.tell_others(cx, move |this, _, cx| {
+            this.apply_site_zoom(&site);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// Takes a site's zoom level in the tabs open on it.
+    fn apply_site_zoom(&mut self, site: &str) {
         for tab in &mut self.tabs {
             let Some(page) = &tab.page else {
                 continue;
@@ -2369,11 +2455,10 @@ impl Browser {
                 .and_then(|url| zoom::site(&url))
                 .is_some_and(|other| other == site)
             {
-                tab.zoom = self.zooms.get(&site, tab.private);
+                tab.zoom = self.shared.zooms.borrow().get(site, tab.private);
                 page.set_zoom(tab.zoom);
             }
         }
-        cx.notify();
     }
 
     /// A new document: take its site's level (WebKit keeps the previous
@@ -2389,7 +2474,7 @@ impl Browser {
             .url()
             .ok()
             .and_then(|url| zoom::site(&url))
-            .map_or(1., |site| self.zooms.get(&site, tab.private));
+            .map_or(1., |site| self.shared.zooms.borrow().get(&site, tab.private));
         if (zoom - tab.zoom).abs() > 1e-3 {
             tab.zoom = zoom;
             page.set_zoom(zoom);
@@ -2410,8 +2495,15 @@ impl Browser {
         }
     }
 
-    fn history(&self, forward: bool) {
-        if let Some(page) = &self.tabs[self.active].page {
+    /// Back and Forward. Back with no page left to go to, in a tab another
+    /// tab opened, closes it and returns to that one, as in Safari.
+    fn history(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = &self.tabs[self.active];
+        if !forward && let Some(to) = self.back_to(self.active) {
+            self.request_discard(lifecycle::Discard::Back { id: tab.id, to }, window, cx);
+            return;
+        }
+        if let Some(page) = &tab.page {
             let _ = if forward {
                 page.raw.go_forward()
             } else {
@@ -2419,6 +2511,21 @@ impl Browser {
             };
         }
     }
+
+    /// The tab Back returns to by closing this one: what opened it, if that's
+    /// still open and this one has no page to go back to.
+    fn back_to(&self, index: usize) -> Option<u64> {
+        let tab = &self.tabs[index];
+        if self.tool.is_some() || tab.page.as_ref().is_some_and(|page| page.can_go().0) {
+            return None;
+        }
+        tab.opener.filter(|&id| {
+            self.tabs.iter().any(|tab| tab.id == id)
+                || self.app(id).is_some()
+                || self.shared.holder(id).is_some_and(|open| open.key != self.key)
+        })
+    }
+
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(page) = &self.tabs[self.active].page {
             let _ = page.raw.reload();
@@ -2464,14 +2571,42 @@ impl Browser {
         );
     }
 
-    fn live_pages(&self, action: &lifecycle::Discard) -> Vec<lifecycle::LivePage> {
-        self.all_tabs()
-            .filter(|tab| action.includes(tab.id) && tab.page.is_some())
-            .map(|tab| lifecycle::LivePage {
-                id: tab.id,
-                revision: tab.revision,
-            })
-            .collect()
+    /// The live pages an action would discard, every window's if it
+    /// concerns them.
+    fn pages_at_stake(
+        &self,
+        action: &lifecycle::Discard,
+        cx: &App,
+    ) -> Vec<(lifecycle::LivePage, Rc<engine::Page>)> {
+        let of = |browser: &Self| -> Vec<_> {
+            browser
+                .all_tabs()
+                .filter(|tab| action.includes(tab.id))
+                .filter_map(|tab| {
+                    let live = lifecycle::LivePage { id: tab.id, revision: tab.revision };
+                    Some((live, tab.page.clone()?))
+                })
+                .collect()
+        };
+        let mut pages = of(self);
+        if action.everywhere() {
+            for other in self.other_browsers() {
+                pages.extend(of(other.read(cx)));
+            }
+        }
+        pages
+    }
+
+    fn live_pages(&self, action: &lifecycle::Discard, cx: &App) -> Vec<lifecycle::LivePage> {
+        self.pages_at_stake(action, cx).into_iter().map(|(live, _)| live).collect()
+    }
+
+    /// Whether the Request Lab holds something typed or under way.
+    fn drafting(&self, cx: &App) -> bool {
+        self.requesting
+            || !self.request_url.read(cx).value().is_empty()
+            || !self.request_headers.read(cx).value().is_empty()
+            || !self.request_body.read(cx).value().is_empty()
     }
 
     async fn check_work(
@@ -2507,29 +2642,34 @@ impl Browser {
         if self.discard_pending {
             return;
         }
-        let expected = self.live_pages(&action);
-        let pages: Vec<_> = self
-            .all_tabs()
-            .filter(|tab| action.includes(tab.id))
-            .filter_map(|tab| tab.page.as_ref().map(|page| (tab.id, page.clone())))
-            .collect();
+        let (expected, pages): (Vec<_>, Vec<_>) = self
+            .pages_at_stake(&action, cx)
+            .into_iter()
+            .map(|(live, page)| (live, (live.id, page)))
+            .unzip();
         self.discard_pending = true;
         let background = cx.background_executor().clone();
         cx.spawn_in(window, async move |this, cx| {
             let states = Self::check_work(&pages, background.clone()).await;
             let answer = this.update_in(cx, |this, window, cx| {
-                if !lifecycle::consent_matches(&expected, &this.live_pages(&action)) {
+                if !lifecycle::consent_matches(&expected, &this.live_pages(&action, cx)) {
                     this.discard_pending = false;
                     this.notice = Some("The open pages changed during the check. Nothing was discarded; try again.".into());
                     cx.notify();
                     return None;
                 }
-                let lab_draft = action == lifecycle::Discard::Quit
-                    && (this.requesting || !this.request_url.read(cx).value().is_empty()
-                        || !this.request_headers.read(cx).value().is_empty()
-                        || !this.request_body.read(cx).value().is_empty());
+                let quitting = action == lifecycle::Discard::Quit;
+                let closing = matches!(action, lifecycle::Discard::CloseWindow { .. });
+                let others = if quitting { this.other_browsers() } else { Vec::new() };
+                let lab_draft = (quitting || closing) && this.drafting(cx)
+                    || others.iter().any(|other| other.read(cx).drafting(cx));
                 let edits = !states.iter().all(|(_, state)| state.clear()) || lab_draft;
-                let downloading = if action == lifecycle::Discard::Quit { this.downloads.iter().filter(|download| download.active()).count() } else { 0 };
+                let active = |browser: &Self| browser.downloads.iter().filter(|download| download.active()).count();
+                let downloading = if quitting {
+                    active(this) + others.iter().map(|other| active(other.read(cx))).sum::<usize>()
+                } else {
+                    0
+                };
                 if !edits && downloading == 0 {
                     this.discard_pending = false;
                     this.discard(action.clone(), window, cx);
@@ -2545,7 +2685,7 @@ impl Browser {
                 };
                 // On the window that shows the page, when it's an app window.
                 let target = match &action {
-                    lifecycle::Discard::Close(id) | lifecycle::Discard::CloseApp(id) | lifecycle::Discard::Suspend(id) => Some(*id),
+                    lifecycle::Discard::Close(id) | lifecycle::Discard::Back { id, .. } | lifecycle::Discard::CloseApp(id) | lifecycle::Discard::Suspend(id) => Some(*id),
                     _ => None,
                 };
                 Some(this.prompt_in(target, PromptLevel::Warning, title, Some(&detail), &["Cancel", confirm], window, cx))
@@ -2559,7 +2699,7 @@ impl Browser {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.discard_pending = false;
                 if confirmed {
-                    if covered && lifecycle::consent_matches(&expected, &this.live_pages(&action)) {
+                    if covered && lifecycle::consent_matches(&expected, &this.live_pages(&action, cx)) {
                         this.discard(action, window, cx);
                     } else {
                         this.notice = Some("The open pages changed while the dialog was open. Nothing was discarded; try again.".into());
@@ -2573,8 +2713,11 @@ impl Browser {
     fn discard(&mut self, action: lifecycle::Discard, window: &mut Window, cx: &mut Context<Self>) {
         use lifecycle::Discard;
         if action == Discard::Quit {
+            for other in self.other_browsers() {
+                other.read(cx).publish_session();
+            }
             if !self.save() {
-                let expected = self.live_pages(&action);
+                let expected = self.live_pages(&action, cx);
                 self.discard_pending = true;
                 let detail = format!(
                     "{}\n\nQuit anyway? The current tab addresses won’t be saved, and unsaved page edits and Request Lab drafts will be lost.",
@@ -2594,7 +2737,7 @@ impl Browser {
                     let _ = this.update_in(cx, |this, _, cx| {
                         this.discard_pending = false;
                         if confirmed
-                            && lifecycle::consent_matches(&expected, &this.live_pages(&action))
+                            && lifecycle::consent_matches(&expected, &this.live_pages(&action, cx))
                         {
                             this.finish_quit(cx);
                         }
@@ -2621,6 +2764,10 @@ impl Browser {
                 self.close_app_unchecked(*id, cx);
                 return;
             }
+            Discard::CloseWindow { .. } => {
+                self.close_window_unchecked(window, cx);
+                return;
+            }
             _ => {}
         }
         if let Discard::CloseTabs { keep, ids } = &action {
@@ -2632,13 +2779,16 @@ impl Browser {
         };
         match action {
             Discard::Close(_) => self.close_unchecked(index, window, cx),
+            Discard::Back { id, to } => {
+                if self.app(to).is_some() {
+                    self.show_app(to, cx);
+                }
+                self.show_elsewhere(to, cx);
+                self.came_from = Some((id, to));
+                self.close_unchecked(index, window, cx);
+            }
             Discard::Suspend(_) => {
-                let tab = &mut self.tabs[index];
-                tab.page = None;
-                tab.media = None;
-                tab.grant = None;
-                tab.loading = false;
-                tab.revision = tab.revision.wrapping_add(1);
+                self.tabs[index].rest();
                 cx.notify();
             }
             Discard::Start(_) => {
@@ -2647,6 +2797,7 @@ impl Browser {
             }
             Discard::Quit
             | Discard::CloseApp(_)
+            | Discard::CloseWindow { .. }
             | Discard::CloseTabs { .. }
             | Discard::MoveTab { .. }
             | Discard::DeleteSpace { .. } => unreachable!(),
@@ -2654,13 +2805,13 @@ impl Browser {
     }
 
     fn finish_quit(&mut self, cx: &App) {
-        if let Err(error) = self.history.flush() {
+        if let Err(error) = self.shared.history.borrow_mut().flush() {
             log::error!("History not saved: {error}");
         }
         // Partial files would otherwise stay in Downloads.
         engine::cancel_downloads();
         #[cfg(target_os = "macos")]
-        if let Some(guard) = &self.termination {
+        if let Some(guard) = &*self.shared.termination.borrow() {
             guard.allow();
         }
         cx.quit();
@@ -2738,7 +2889,7 @@ fn main() -> anyhow::Result<()> {
     mcp::start(&dir, agent_send)?;
     // The data store sessions used before Spaces; it becomes the first Space.
     let profile = profile_id(&dir)?;
-    let (saved, notice) = match store.load(profile) {
+    let (mut saved, notice) = match store.load(profile) {
         Ok(saved) => (saved, None),
         Err(error) => (
             Session::fresh(profile),
@@ -2770,9 +2921,11 @@ fn main() -> anyhow::Result<()> {
         };
         cx.bind_keys([
             KeyBinding::new(&format!("{modifier}-t"), NewTab, None),
+            KeyBinding::new(&format!("{modifier}-n"), NewWindow, None),
             KeyBinding::new(&format!("{modifier}-shift-n"), NewPrivateTab, None),
             KeyBinding::new(&format!("{modifier}-o"), OpenFile, None),
             KeyBinding::new(&format!("{modifier}-w"), CloseTab, None),
+            KeyBinding::new(&format!("{modifier}-shift-w"), CloseWindow, None),
             KeyBinding::new(&format!("{modifier}-shift-t"), ReopenTab, None),
             KeyBinding::new(&format!("{modifier}-l"), FocusAddress, None),
             KeyBinding::new(&format!("{modifier}-shift-c"), CopyUrl, None),
@@ -2834,83 +2987,56 @@ fn main() -> anyhow::Result<()> {
                 None,
             )
         }));
-        let (handle, view) = gpui::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(1240.), px(820.)),
-                    cx,
-                ))),
-                window_min_size: Some(size(px(880.), px(600.))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Gradient".into()),
-                    appears_transparent: true,
-                    traffic_light_position: Some(ui::traffic_lights()),
-                }),
-                // The shell draws its own titlebar: the toolbar and the
-                // sidebar's top row move the window themselves, so controls
-                // inside the titlebar band never start a native drag.
-                app_owns_titlebar_drag: true,
-                // GPUI draws transparently over the system sidebar material
-                // (engine::install_backdrop); the page panel stays opaque.
-                window_background: WindowBackgroundAppearance::Transparent,
-                ..Default::default()
-            },
-            cx,
-            |window, cx| {
-                cx.new(|cx| {
-                    let mut browser = Browser::new(store, saved, notice, window, cx);
-                    if let Some(url) = initial {
-                        browser.navigate(url, window, cx);
-                    }
-                    browser
-                })
-            },
-        )
-        .expect("Could not open Browser window");
-        let agent_view = view.downgrade();
+        let (events, received) = async_channel::bounded(256);
+        #[cfg(target_os = "macos")]
+        engine::watch_native_clicks(events.clone());
+        #[cfg(target_os = "macos")]
+        engine::watch_swipes(events.clone());
+        updates::start();
+        let beside = std::mem::take(&mut saved.windows);
+        let restored = spaces::restore_session(saved);
+        let shared = windows::Shared::new(store, restored.next_id, events);
+        let start = windows::Start {
+            main: true,
+            spaces: restored.spaces,
+            current: restored.current,
+            tabs: restored.tabs,
+            active: restored.active,
+            parked: restored.parked,
+            apps: restored.apps,
+            notice,
+            compact: shared.settings.borrow().compact_sidebar,
+            frame: None,
+        };
+        let main = windows::open(&shared, start, cx).expect("Could not open Browser window");
+        if let Some(url) = initial {
+            main.update(cx, |this, window, cx| this.navigate(url, window, cx));
+        }
+        #[cfg(target_os = "macos")]
+        shared
+            .termination
+            .replace(Some(engine::TerminationGuard::install(shared.events.clone())));
+        windows::reopen(&shared, beside, cx);
+        let router = shared.clone();
+        cx.spawn(async move |cx| {
+            while let Ok(event) = received.recv().await {
+                cx.update(|cx| router.deliver(event, cx));
+            }
+        })
+        .detach();
+        let agents = shared.clone();
         cx.spawn(async move |cx| {
             while let Ok(command) = agent_receive.recv().await {
-                if handle
-                    .update(cx, |_, window, cx| {
-                        agent_view.update(cx, |this, cx| this.agent_command(command, window, cx))
-                    })
-                    .is_err()
-                {
-                    break;
-                }
+                cx.update(|cx| agents.agent_command(command, cx));
             }
         })
         .detach();
-        let urls_view = view.downgrade();
         cx.spawn(async move |cx| {
             while let Ok(urls) = urls_receive.recv().await {
-                let _ = handle.update(cx, |_, window, cx| {
-                    let _ = urls_view.update(cx, |this, cx| {
-                        // Web links, or files opened with Gradient from Finder.
-                        for url in urls {
-                            if mcp::origin(&url).is_some() || model::is_file_url(&url) {
-                                this.new_tab(url, false, window, cx);
-                            }
-                        }
-                    });
-                });
+                cx.update(|cx| shared.open_urls(urls, cx));
             }
         })
         .detach();
-        let weak = view.downgrade();
-        let _ = handle.update(cx, |_, window, cx| {
-            window.on_window_should_close(cx, move |window, cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    this.request_discard(lifecycle::Discard::Quit, window, cx)
-                });
-                false
-            });
-        });
-        #[cfg(target_os = "macos")]
-        view.update(cx, |this, _| {
-            this.termination = Some(engine::TerminationGuard::install(this.events.clone()));
-        });
         cx.activate(true);
     });
     Ok(())
@@ -2920,11 +3046,12 @@ fn main() -> anyhow::Result<()> {
 mod tests {
     use super::{START, Tab, folders::child_position};
 
+    /// Tabs as (id, the one it's nested under).
     fn tabs(list: &[(u64, Option<u64>)]) -> Vec<Tab> {
         list.iter()
-            .map(|&(id, opener)| {
+            .map(|&(id, parent)| {
                 let mut tab = Tab::new(id, START.into(), false);
-                tab.opener = opener;
+                (tab.parent, tab.opener) = (parent, parent);
                 tab
             })
             .collect()
