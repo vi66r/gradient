@@ -270,6 +270,12 @@ impl Browser {
         let mut sections = vec![
             section("General", None, vec![self.default_browser_row(p, cx)], p),
             section("Search", None, self.search_rows(p, cx), p),
+            section(
+                "Agents",
+                Some("Let an agent such as Claude Code work in tabs you pick. Connect it once here; it sees nothing until you share a tab.".into()),
+                self.agent_rows(p, cx),
+                p,
+            ),
         ];
         let space_note = format!("Each Space keeps its own. These belong to “{name}”.");
         if private {
@@ -345,6 +351,67 @@ impl Browser {
             control,
             p,
         )
+    }
+
+    /// Who's connected, how to connect, and what each kind of access allows.
+    fn agent_rows(&self, p: Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let names = connect::names(&self.agents);
+        let (title, detail) = match &names {
+            Some(names) => (
+                format!("Connected: {names}"),
+                "Now share a tab with the agent button beside its address.",
+            ),
+            None => (
+                "No agent connected".into(),
+                "Agents connect as they start, so open Gradient first.",
+            ),
+        };
+        let light = div()
+            .size(px(9.))
+            .rounded_full()
+            .map(|dot| match names {
+                Some(_) => dot.bg(rgb(p.accent)),
+                None => dot.border_1().border_color(rgb(p.muted)),
+            })
+            .into_any_element();
+        let mut rows = vec![setting_row_owned(title, Some(detail.into()), light, p)];
+        if connect::here().is_some() {
+            rows.extend(connect::App::ALL.into_iter().enumerate().map(|(index, app)| {
+                let (label, icon) = match self.copied == Some(app) {
+                    true => ("Copied", IconName::Check),
+                    false => (app.copy_label(), IconName::Copy),
+                };
+                let copy = pill_button("copy-setup", label, icon, p)
+                    .id(("copy-setup", index))
+                    .w(px(136.))
+                    .on_click(cx.listener(move |this, _, _, cx| this.copy_setup(app, cx)));
+                setting_row(app.name(), Some(app.steps().into()), copy.into_any_element(), p)
+            }));
+        } else {
+            rows.push(note_row(
+                "Move Gradient to your Applications folder and open it from there to connect an agent.",
+                p,
+            ));
+        }
+        let mark = |trusted| {
+            Icon::new(IconName::Bot)
+                .size_4()
+                .text_color(rgb(agent_color(p, self.dark, trusted)))
+                .into_any_element()
+        };
+        rows.push(setting_row(
+            "Sharing a tab",
+            Some("Agents read what you see in that tab, and click and type in it. Gradient asks you before anything that may submit or change something.".into()),
+            mark(false),
+            p,
+        ));
+        rows.push(setting_row(
+            "Trusting a site",
+            Some("Full access to every tab on it, without asking: screenshots, code and data, uploads. For sites you’re developing.".into()),
+            mark(true),
+            p,
+        ));
+        rows
     }
 
     fn search_rows(&self, p: Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {

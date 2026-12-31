@@ -10,10 +10,13 @@
 //!
 //! Either way, an agent's scripts run in a content world of their own,
 //! which the page can't see into or tamper with.
-use crate::{Browser, Tab, engine, mcp, permissions::Kind};
-use gpui::{AsyncWindowContext, Context, PromptLevel, WeakEntity, Window};
+use crate::{Browser, Tab, Tool, connect, engine, mcp, permissions::Kind};
+use gpui::{AsyncWindowContext, ClipboardItem, Context, PromptLevel, WeakEntity, Window};
 use serde_json::{Value, json};
-use std::{rc::Rc, time::Instant};
+use std::{
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 /// How far agents may go in a tab.
 #[derive(Clone, Debug, PartialEq)]
@@ -72,6 +75,45 @@ impl Browser {
         }
     }
 
+    /// Agents come and go on their own; what's on screen follows.
+    pub(crate) fn look_for_agents(&mut self, cx: &mut Context<Self>) {
+        let agents = mcp::connected();
+        if self.agents == agents {
+            return;
+        }
+        if !agents.is_empty() && self.notice.as_deref() == Some(connect::NOBODY) {
+            self.notice = None;
+        }
+        self.agents = agents;
+        cx.notify();
+    }
+
+    /// Copies what sets `app` up to reach this Gradient.
+    pub(crate) fn copy_setup(&mut self, app: connect::App, cx: &mut Context<Self>) {
+        let Some((program, profile)) = connect::here() else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(app.setup(&program, profile.as_deref())));
+        self.copied = Some(app);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.copied == Some(app) {
+                    this.copied = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// From the notice after sharing with nobody there.
+    pub(crate) fn set_up_agents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.notice = None;
+        self.show_tool(Tool::Settings, window, cx);
+    }
+
     pub(crate) fn toggle_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.toggle_agent_for(self.active, window, cx);
     }
@@ -118,7 +160,11 @@ impl Browser {
             PromptLevel::Warning,
             "Share this tab with agents?",
             Some(&format!(
-                "Connected local agents may read what you can see in this tab on {host} and click and type in it; Gradient asks you before anything that may submit or change something. Content may be sent to their model provider. Sharing ends when you stop it, the tab leaves {host}, or Gradient quits.\n\nTrusting {host} instead gives agents full access in every tab on it, as for a site you're developing."
+                "{}\n\nShare Tab: agents can read what you see in this tab, and click and type in it. Gradient asks you before anything that may submit or change something. It ends when you stop it, the tab leaves {host}, or Gradient quits.\n\nTrust Site: agents get full access to every tab on {host}, without asking. For sites you’re developing.\n\nWhat agents read may go to their model provider.",
+                match connect::names(&self.agents) {
+                    Some(names) => format!("Connected now: {names}."),
+                    None => "No agent is connected yet. You can set one up after this.".into(),
+                }
             )),
             &["Cancel", "Share Tab", "Trust Site…"],
             cx,
@@ -137,6 +183,7 @@ impl Browser {
                         if let Some(tab) = this.tab_mut(id) {
                             tab.grant = Some((origin, epoch));
                         }
+                        this.mention_nobody();
                         cx.notify();
                     }
                 });
@@ -176,12 +223,21 @@ impl Browser {
                     };
                     if let Err(error) = this.shared.permissions.borrow_mut().allow(&profile, &origin, &[Kind::Agents]) {
                         this.notice = Some(error.to_string());
+                    } else {
+                        this.mention_nobody();
                     }
                     cx.notify();
                 });
             }
         })
         .detach();
+    }
+
+    /// A tab opened to agents with none there to use it.
+    fn mention_nobody(&mut self) {
+        if mcp::connected().is_empty() {
+            self.notice = Some(connect::NOBODY.into());
+        }
     }
 
     fn stop_trusting(

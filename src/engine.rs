@@ -1386,6 +1386,45 @@ impl Page {
         }
     }
 
+    /// Where the glow goes in the page's window, and its shape there.
+    #[cfg(target_os = "macos")]
+    fn glow_shape(
+        &self,
+        host: &objc2_app_kit::NSView,
+        container: &objc2_app_kit::NSView,
+    ) -> (objc2_foundation::NSRect, glow::Shape) {
+        // The window's own corners, where the glow follows them.
+        let full_screen = container.window().is_some_and(|window| {
+            window.styleMask().contains(objc2_app_kit::NSWindowStyleMask::FullScreen)
+        });
+        let corner = |radius: f32| if full_screen { 0. } else { f64::from(radius) };
+        if self.card.get() {
+            // The whole card: the address bar above the page, and whatever a
+            // notice takes below it, down to the card's margin and hairline.
+            let mut card = host.frame();
+            let bar = f64::from(crate::ui::CONTROL_ZONE);
+            let inset = f64::from(crate::ui::card_inset());
+            let floating = inset > 0.5;
+            let foot = if floating { inset + 1. } else { 0. };
+            if container.isFlipped() {
+                card.origin.y -= bar;
+                card.size.height = container.bounds().size.height - foot - card.origin.y;
+            } else {
+                card.size.height += card.origin.y - foot + bar;
+                card.origin.y = foot;
+            }
+            let top = f64::from(crate::ui::card_radius());
+            let bottom = if floating { top } else { corner(window_radius()) };
+            (card, glow::Shape { floating, top, bottom })
+        } else {
+            // An app window glows as a whole, its strip included. It has no
+            // toolbar, so its corners are the tighter ones; see
+            // `round_window`.
+            let radius = corner(window_radius().min(16.));
+            (container.bounds(), glow::Shape { floating: false, top: radius, bottom: radius })
+        }
+    }
+
     /// Fits the glow to the page's host, creating it when the tab is shared.
     #[cfg(target_os = "macos")]
     fn update_glow(&self) {
@@ -1413,14 +1452,8 @@ impl Page {
                 Some(&host.0),
             );
         }
-        // Around the whole card, the bar above the page included.
-        let mut card = host.0.frame();
-        let bar = if self.card.get() { f64::from(crate::ui::CONTROL_ZONE) } else { 0. };
-        card.size.height += bar;
-        if container.isFlipped() {
-            card.origin.y -= bar;
-        }
-        glow.place(card, f64::from(crate::ui::card_radius()));
+        let (area, shape) = self.glow_shape(&host.0, &container);
+        glow.place(area, shape);
         if glow.isHidden() != host.0.isHidden() {
             glow.setHidden(host.0.isHidden());
         }
@@ -1663,6 +1696,12 @@ fn native_host_needs_update(page: &Page, bounds: Bounds<Pixels>) -> bool {
     }
     host.0.isHidden() == page.visible.get()
         || host.0.frame() != native_frame(&container, bounds)
+        // The host can be in place already, resized with its window, while
+        // what the glow goes by (a notice, full screen) has changed.
+        || page.glow.borrow().as_ref().is_some_and(|glow| {
+            let (area, shape) = page.glow_shape(&host.0, &container);
+            !glow.fits(area, shape)
+        })
 }
 
 #[cfg(target_os = "macos")]

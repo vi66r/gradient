@@ -2,6 +2,7 @@ extern crate gpui_kit as gpui;
 mod agent;
 mod apps;
 mod assets;
+mod connect;
 mod downloads;
 mod engine;
 mod extensions;
@@ -262,6 +263,10 @@ struct Browser {
     compact: bool,
     /// The dragged tab, once it's clear of the list.
     torn: Option<windows::Torn>,
+    /// The agents connected, as last looked; see `mcp::connected`.
+    agents: Vec<String>,
+    /// The setup last copied from Settings, for a moment.
+    copied: Option<connect::App>,
     /// The window's title as AppKit last heard it.
     titled: String,
     // Native views must drop before the shared Linux WebContext.
@@ -493,6 +498,8 @@ impl Browser {
             chrome: Default::default(),
             compact: start.compact,
             torn: None,
+            agents: mcp::connected(),
+            copied: None,
             titled: String::new(),
             ids: shared.ids.clone(),
             events: shared.events.clone(),
@@ -725,6 +732,7 @@ impl Browser {
                                 cx.notify();
                             }
                         }
+                        this.look_for_agents(cx);
                         // The drag ended without the button coming up here.
                         if this.torn.is_some() && !cx.has_active_drag() {
                             this.torn = None;

@@ -1404,7 +1404,7 @@ impl Render for Browser {
             .min_h_0()
             // What shows in the instant the page trails the bar above it.
             .when(live, |body| {
-                let foot = px(card_radius() - 1.);
+                let foot = px(if self.notice.is_none() { card_radius() - 1. } else { 0. });
                 body.bg(rgb(self.bar_ground(p))).rounded_bl(foot).rounded_br(foot)
             })
             .child(content);
@@ -1449,9 +1449,11 @@ impl Render for Browser {
         );
         CARD_INSET.with(|now| now.set(inset));
         let floating = inset > 0.5;
+        // A notice takes the card's foot, and its corners, from the page.
+        let foot = self.notice.is_none();
         engine::set_card_corners(engine::CardCorners {
-            bottom_left: !full_width,
-            bottom_right: floating,
+            bottom_left: foot && !full_width,
+            bottom_right: foot && floating,
         });
         div()
             .key_context("Browser")
@@ -1647,6 +1649,7 @@ impl Render for Browser {
                             .child(body)
                             .children(self.suggestion_list(p, reveal, cx))
                             .when_some(self.notice.clone(), |d, message| {
+                                let nobody = message == connect::NOBODY;
                                 d.child(
                                     div()
                                         .flex_shrink_0()
@@ -1656,6 +1659,8 @@ impl Render for Browser {
                                         .flex()
                                         .items_center()
                                         .gap_2()
+                                        .when(!full_width, |bar| bar.rounded_bl(px(card_radius() - 1.)))
+                                        .when(floating, |bar| bar.rounded_br(px(card_radius() - 1.)))
                                         .border_t_1()
                                         .border_color(rgb(p.line))
                                         .bg(rgb(p.field))
@@ -1666,6 +1671,15 @@ impl Render for Browser {
                                                 .text_color(rgb(p.muted)),
                                         )
                                         .child(div().flex_1().min_w_0().child(message))
+                                        .when(nobody, |bar| {
+                                            bar.child(
+                                                pill_button("set-up-agents", "Connect an Agent", IconName::Bot, p)
+                                                    .h(px(26.))
+                                                    .on_click(cx.listener(|this, _, w, cx| {
+                                                        this.set_up_agents(w, cx)
+                                                    })),
+                                            )
+                                        })
                                         .child(
                                             icon_button(
                                                 "dismiss-notice",
@@ -1903,13 +1917,16 @@ impl Browser {
     fn share_button(&self, ground: Ground, wash: u32, cx: &mut Context<Self>) -> Stateful<Div> {
         let access = self.agent_access(&self.tabs[self.active]);
         let trusted = access.as_ref().is_some_and(|a| a.trusted());
-        let (label, tip) = match &access {
-            Some(_) if trusted => (
-                Some("Trusted"),
-                "Agents have full access to this site. Click to stop trusting it.",
-            ),
-            Some(_) => (Some("Shared"), "Agents can see this tab. Click to stop sharing."),
-            None => (None, "Share this tab with agents"),
+        let label = access.as_ref().map(|_| if trusted { "Trusted" } else { "Shared" });
+        let names = connect::names(&self.agents);
+        let tip: SharedString = match (&access, names) {
+            (None, _) => "Share this tab with agents".into(),
+            (_, None) if trusted => "Trusted, but no agent is connected. Click to stop trusting.".into(),
+            (_, None) => "Shared, but no agent is connected. Click to stop sharing.".into(),
+            (_, Some(names)) if trusted => {
+                format!("Full access to this site for {names}. Click to stop trusting.").into()
+            }
+            (_, Some(names)) => format!("Shared with {names}. Click to stop sharing.").into(),
         };
         // The agents' color, in the shade for this ground; on a chip of the
         // card's color where the page's would drown it.
@@ -1923,7 +1940,7 @@ impl Browser {
         div()
             .id("agent-access")
             .role(Role::Button)
-            .aria_label(tip)
+            .aria_label(tip.clone())
             .aria_selected(access.is_some())
             .h(px(BAR_CONTROL))
             .flex_shrink_0()
@@ -1947,7 +1964,7 @@ impl Browser {
                 }
             })
             .active(|s| s.opacity(0.55))
-            .tooltip(placed(move || Tooltip::new(tip).action(&ToggleAgent, None)))
+            .tooltip(placed(move || Tooltip::new(tip.clone()).action(&ToggleAgent, None)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, w, cx| this.toggle_agent(w, cx)))
             .child(Icon::new(IconName::Bot).size_4())

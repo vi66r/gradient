@@ -61,7 +61,7 @@ Normal app state lives in `~/Library/Application Support/Gradient`. A profile UU
 - **Tabs opened from a tab** nest under it, one level deep, and fold away with it. Back on such a tab, with nothing left to go back to, closes it and returns to the tab it came from, in whichever window that is.
 - **App windows.** A tab's pop-out button (beside its ✕) or **Tab → Open in App Window** moves the live page into a window of its own, with no sidebar or toolbar: only a slim strip in the page's color. The strip's handle opens Back, Forward and the return button, which moves the page back into the browser window as a tab, in the place it left; nothing reloads either way. The window glides out of the card and back onto it (not with Reduce Motion). The page keeps its Space's sign-ins, permissions and history, and pages it opens in new tabs go to the browser window. App windows reopen at launch where they were.
 - **Updates.** Release builds check for a new version once a day and ask before downloading it (**Gradient → Check for Updates…** checks now). Downloads must carry Gradient's update signature and Developer ID signature, or Sparkle refuses them. A check sends only the app's name and version (in its user agent); Sparkle's system profiling stays off.
-- **Settings** (⌘, or the gear in the sidebar footer) and **History** (⌘Y or the clock) open in the page card, as the Request Lab does. Settings holds the default browser, the search engine and search suggestions for every Space, and the current Space's history, website data, site permissions (agent trust included) and extensions. History lists the Space's pages by day, searchable, with each removable and recent ranges clearable.
+- **Settings** (⌘, or the gear in the sidebar footer) and **History** (⌘Y or the clock) open in the page card, as the Request Lab does. Settings holds the default browser, the search engine, search suggestions and agent setup for every Space, and the current Space's history, website data, site permissions (agent trust included) and extensions. History lists the Space's pages by day, searchable, with each removable and recent ranges clearable.
 - Address suggestions from history, open tabs and, unless turned off in Settings, the search engine. Only searches are sent to the engine (never addresses), without cookies, and never from the Private Space.
 - Native **Request lab**: HTTP methods, custom headers and body, status/timing/size, formatted JSON responses, and cURL export. Requests run off the UI thread, have a 30-second timeout, and cap displayed responses at 2 MiB. Redirects are returned for inspection rather than automatically followed.
 - WebKit Inspector and a small opt-in local MCP server.
@@ -72,22 +72,22 @@ Request lab data stays in memory and is separate from page cookies and sessions.
 
 ## Local MCP
 
-Keep Gradient running. Configure your MCP client to start this stdio command (replace the absolute path for your checkout):
+**Settings → Agents** connects an agent: it copies the setup command for Claude Code or Codex, or the config for other MCP clients, with this copy of Gradient's own path filled in, and shows which agents are connected. Agents connect as they start, so keep Gradient running and start a new session after the setup. The config looks like this:
 
 ```json
 {
   "mcpServers": {
     "gradient": {
-      "command": "/path/to/gradient/dist/Gradient.app/Contents/MacOS/gradient",
+      "command": "/Applications/Gradient.app/Contents/MacOS/gradient",
       "args": ["mcp"]
     }
   }
 }
 ```
 
-For a development profile, set the client's `GRADIENT_DATA_DIR` environment variable to the same value as the app. The bridge does not start the GUI or acquire its profile lock.
+For a development profile, set the client's `GRADIENT_DATA_DIR` environment variable to the same value as the app; what Settings copies includes it. The bridge does not start the GUI or acquire its profile lock.
 
-Agents see nothing until you open a tab to them with the agent button (beside Request Lab) or a tab's agent icon. There are two levels, and only you can grant either, in Gradient:
+Agents see nothing until you open a tab to them with the agent button beside its address, or **Tab → Share with Agents…**. There are two levels, and only you can grant either, in Gradient:
 
 - **Shared** (untrusted): one tab, in memory, on its exact origin (scheme/host/port), until you stop it, the tab changes origin, is suspended or closed, or Gradient quits. Agents read only the text a person can see (hidden, off-screen, tiny, transparent and background-colored text is left out), click and type as real input (`isTrusted` events, which need the tab on screen; otherwise they fall back to scripted events and say so), and stay on the origin. Before a click that may submit or change something (a form's submit button, or labels like Pay, Send, Delete), Gradient asks you. Password and file fields can't be filled. The card glows in the accent color.
 - **Trusted**: a site you trust, remembered with its site permissions (per Space) until you stop trusting it there or reset the site's permissions. Every tab on it is open to agents, with no prompts: screenshots, HTML and an accessibility outline, console messages and uncaught errors, network loads (URL, method, status, type, size, time), JavaScript in the page, real key presses (tab in front), uploads of local files (25 MB in all), and navigation anywhere, skipping the unsaved-work prompt. The card glows amber. Trust only sites you develop or fully control.
